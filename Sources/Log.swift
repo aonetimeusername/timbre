@@ -38,11 +38,10 @@ enum Log {
                     try? FileManager.default.removeItem(at: old)
                     try? FileManager.default.moveItem(at: url, to: old)
                 }
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                }
-                handle = try? FileHandle(forWritingTo: url)
-                _ = try? handle?.seekToEnd()
+                // O_APPEND: every write lands at the current end, so two copies writing at once (the old one
+                // quitting while the new one starts) don't overwrite each other's lines
+                let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+                handle = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : nil
             }
             let data = line.data(using: .utf8)!
             handle?.write(data)

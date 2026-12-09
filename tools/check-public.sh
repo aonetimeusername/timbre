@@ -10,7 +10,7 @@
 #                                    # the commit author is public by design)
 #
 # A <dir> with an app inside (a mounted DMG copied out) also reports the binary: its signature carries the
-# certificate (developer name, team ID) and Swift symbol names carry words like "owner". Look at what matched
+# certificate (developer name, team ID), and Swift's mangled symbol names contain common English words. Look at what matched
 # with `codesign --remove-signature` on a copy before treating it as a leak.
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
@@ -31,7 +31,7 @@ while IFS= read -r word || [ -n "$word" ]; do
   [ -z "$word" ] && continue
   # text in any case; binary files (pictures, icons) only in the exact case, or compressed bytes match by chance
   found=$( { grep -r -I -i -l -F --exclude-dir=.git -- "$word" "$tree"; grep -r -a -l -F --exclude-dir=.git -- "$word" "$tree"; } 2>/dev/null | sort -u |
-          sed "s|^$tree/||" | grep -v -x 'tools/check-public.sh')
+          sed "s|^$tree/||")
   if [ -n "$found" ]; then echo "deny string #$n found in:"; echo "$found" | sed 's/^/  /'; status=1; fi
   for bin in $bins; do
     # The team ID is part of the code signature by design; check only the code and its strings.
