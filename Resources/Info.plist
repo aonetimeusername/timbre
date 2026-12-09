@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Timbre</string>
+  <key>CFBundleDisplayName</key><string>Timbre</string>
+  <key>CFBundleExecutable</key><string>Timbre</string>
+  <key>CFBundleIdentifier</key><string>__BUNDLE_ID__</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>__BUILD__</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
+  <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
+  <key>LSMinimumSystemVersion</key><string>__MIN_MACOS__</string>
+  <key>LSUIElement</key><true/>
+  <key>NSAudioCaptureUsageDescription</key><string>Timbre processes what your Mac plays to make it sound better. The sound never leaves your Mac and is never recorded.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Timbre uses the microphone only when you ask: to measure your room, or to listen for background noise. Nothing is recorded or sent anywhere.</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 NAZAROFF.STUDIO</string>
+</dict>
+</plist>

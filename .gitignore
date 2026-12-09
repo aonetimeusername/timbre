@@ -1,0 +1,7 @@
+build/
+dist/
+*.o
+.DS_Store
+Local/
+demo/
+.build/

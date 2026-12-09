@@ -1,0 +1,3 @@
+/* Permission texts in Russian; English ones are in Info.plist. */
+"NSAudioCaptureUsageDescription" = "Timbre обрабатывает звук, который играет Mac, чтобы он звучал лучше. Звук не записывается и никуда не уходит с Mac.";
+"NSMicrophoneUsageDescription" = "Timbre включает микрофон, только когда вы просите: чтобы измерить комнату или слушать фоновый шум. Ничего не записывается и никуда не отправляется.";
