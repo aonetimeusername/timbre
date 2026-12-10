@@ -36,14 +36,19 @@ enum Composer {
     }
 
     /// How much quieter than its level target the processed sound may play to make room for the enhancement:
-    /// up to 4 dB while the device volume is at least 6 dB below full (the listener has room to turn up), none
-    /// near full volume or when the volume is unknown. Headphones always get 2 dB: at any volume they have plenty
-    /// of level, and without it a loud master fades their whole enhancement away.
-    static func headroomCap(volumeDb: Double?, kind: DeviceKind? = nil) -> Double {
+    /// up to 4 dB (6 on the large built-in speakers in the modes their own sound plays in) while the device volume is at
+    /// least 6 dB below full (the listener has room to turn up), none near full volume or when the volume is
+    /// unknown. Headphones always get 2 dB: at any volume they have plenty of level, and without it a loud master
+    /// fades their whole enhancement away.
+    static func headroomCap(volumeDb: Double?, kind: DeviceKind? = nil, mode: SoundMode? = nil) -> Double {
         let floor = kind == .headphones ? 2.0 : 0
         guard let v = volumeDb else { return floor }
-        return max(min(max(-6 - v, 0), 4), floor)
+        let top = kind.map { voiced($0, mode) } == true ? max(voicing.room, 4) : 4
+        return max(min(max(-6 - v, 0), top), floor)
     }
+
+    /// The most the sound may play below the original on this kind of output, in dB (for the texts).
+    static func headroomTop(kind: DeviceKind) -> Double { voiced(kind, .music) ? max(voicing.room, 4) : 4 }
 
     /// The room a fresh auto level starts with (dB) on a device it knows nothing about: headphones always have 2 dB
     /// (above). A known device starts from its own last trim and room instead (AppModel.levelMemory): the first
@@ -67,6 +72,123 @@ enum Composer {
     /// the drivers run out of travel there and the bass turns to mud.
     static let smallSpeakerBassCapDb = 4.0
 
+    /// The sound of the large built-in speakers (14/16-inch MacBook Pro, 15-inch Air) in music and films. With the
+    /// preset alone the tone stayed within 1 dB of the original at normal volume and the listener heard only the
+    /// wider image; this is the part meant to be heard at once: more body where the woofers really play, harmonics
+    /// of the notes below them, a little less low-mid, more presence and air.
+    /// Every number can be changed without a rebuild: "prefs": {"voicing": {"body": 3}} in state.json
+    /// (tools/prefs.py voicing.body=3) or render --voicing body=3,air=0; `off` is the sound before it.
+    struct Voicing: Equatable {
+        var body = 5.0          // dB, bell at 110 Hz; nothing is added below the woofers' limit
+        var lowmid = -2.0       // dB, bell at 320 Hz
+        var pres = 1.5          // dB, bell at 3 kHz
+        var air = 3.0           // dB, shelf from 10 kHz
+        var vb = 0.4            // harmonics of what lies below the woofers' limit, added to the preset's
+        var bassCap = 6.0       // dB, all bass boosts together (body, bass knob, loudness, track balance)
+        var trebleCap = 3.5     // dB, all boosts above 2.5 kHz together: a track the balance already brightened
+                                // gets little more on top
+        var room = 6.0          // dB the sound may play below the original to make room (given back by the volume)
+        var base = 3.0          // dB of that room kept ready at all times: found by the limiter instead, a loud
+                                // master limits by 4-6 dB for its first seconds
+        var movieBody = 0.6     // share of the body in films: the whole of it makes a male voice boom
+
+        static let off = Voicing(body: 0, lowmid: 0, pres: 0, air: 0, vb: 0, bassCap: smallSpeakerBassCapDb,
+                                 trebleCap: 99, room: 4, base: 0)
+        static let keys = ["body", "lowmid", "pres", "air", "vb", "bassCap", "trebleCap", "room", "base", "movieBody"]
+
+        /// The defaults with the given numbers replaced; unknown keys are ignored.
+        init(overrides: [String: Double]) {
+            self.init()
+            for (k, v) in overrides {
+                switch k {
+                case "body": body = v
+                case "lowmid": lowmid = v
+                case "pres": pres = v
+                case "air": air = v
+                case "vb": vb = v
+                case "bassCap": bassCap = v
+                case "trebleCap": trebleCap = v
+                case "room": room = v
+                case "base": base = v
+                case "movieBody": movieBody = v
+                default: break
+                }
+            }
+        }
+        init() {}
+        init(body: Double, lowmid: Double, pres: Double, air: Double, vb: Double, bassCap: Double, trebleCap: Double,
+             room: Double, base: Double) {
+            self.body = body; self.lowmid = lowmid; self.pres = pres; self.air = air; self.vb = vb
+            self.bassCap = bassCap; self.trebleCap = trebleCap; self.room = room; self.base = base
+        }
+    }
+    static var voicing = Voicing()
+
+    /// The sound of closed over-ear headphones where it differs from the earbud one, as numbers that can be changed
+    /// without a rebuild: "prefs": {"overEar": {"width": 0.5}} in state.json (tools/prefs.py overEar.width=0.5), or
+    /// `--over-ear width=0.5` on the bench. They play the whole bass themselves and most lift it already, so the
+    /// earbud weight at 120 Hz lands on top of theirs, and a bass-heavy master may be thinned on them; the larger
+    /// dose at low volumes was measured on earbuds only.
+    struct OverEar: Equatable {
+        var body = 0.0          // dB at 120 Hz (earbuds: 2.5)
+        var lowmid = 0.0        // dB at 300 Hz (earbuds: -0.5)
+        var air = 2.0           // dB from 10 kHz (earbuds: 2)
+        var width = 1.0         // share of the earbud widening
+        var scene = 1.0         // share of the scene
+        var dose = 0.0          // what low volumes may add to the dose of 1 (earbuds: 0.5)
+        var trackLift = 0.5     // share of the track balance's bass lift below 150 Hz (its cuts pass whole)
+        var centre = 1.0        // 1: the auto level holds the centre's level, 0: the whole loudness as on earbuds
+
+        static let keys = ["body", "lowmid", "air", "width", "scene", "dose", "trackLift", "centre"]
+
+        init() {}
+
+        /// The defaults with the given numbers replaced; unknown keys are ignored.
+        init(overrides: [String: Double]) {
+            for (k, v) in overrides {
+                switch k {
+                case "body": body = v
+                case "lowmid": lowmid = v
+                case "air": air = v
+                case "width": width = v
+                case "scene": scene = v
+                case "dose": dose = v
+                case "trackLift": trackLift = v
+                case "centre": centre = v
+                default: break
+                }
+            }
+        }
+    }
+    static var overEar = OverEar()
+
+    /// Whether the auto level holds the centre's level rather than the whole loudness (see AutoLevel.byCentre).
+    static func levelByCentre(_ s: DeviceSettings) -> Bool { s.kind == .headphones && s.fit == .overEar && overEar.centre > 0.5 }
+
+    /// The most all bass boosts together may reach on a box that cannot be asked for more.
+    static func bassCap(_ kind: DeviceKind, _ mode: SoundMode) -> Double {
+        voiced(kind, mode) ? max(voicing.bassCap, smallSpeakerBassCapDb) : smallSpeakerBassCapDb
+    }
+
+    /// A curve kept to what a small box can play: nothing added below its limit (it would only trip the box's own
+    /// limiter), bass boosts together under the cap, and where the large built-in speakers' own sound plays the
+    /// treble ones too (`treble` false: the listener's own equaliser is on, its sliders are not capped).
+    static func boxed(_ curve: Curve, _ kind: DeviceKind, _ mode: SoundMode, low: Double, treble: Bool = true) -> Curve {
+        let c = curve.noBoostBelow(low * 0.9).capBoost(bassCap(kind, mode), below: 300)
+        return treble && voiced(kind, mode) ? c.capBoost(voicing.trebleCap, above: 2500) : c
+    }
+
+    /// Whether the large built-in speakers' own sound plays in this mode. Calls, games, night and the untouched
+    /// mode keep the preset and its limits as they were.
+    static func voiced(_ kind: DeviceKind, _ mode: SoundMode?) -> Bool {
+        kind == .laptop && laptopSpeakers == .large && (mode == .auto || mode == .music || mode == .movie)
+    }
+
+    /// Room the auto level keeps ready for that sound without waiting for the limiter to ask (never past the cap).
+    static func headroomBase(volumeDb: Double?, kind: DeviceKind, mode: SoundMode) -> Double {
+        voiced(kind, mode) ? min(max(voicing.base, 0), headroomCap(volumeDb: volumeDb, kind: kind, mode: mode)) : 0
+    }
+
     /// How much of Timbre's own sound plays, as a multiple of the preset. Chosen here, not by the listener: as much
     /// as was shown not to break anything. Headphones playing music get 1.5: at 1 the result was hard to tell from
     /// the original on earbuds, and at 1.5 fourteen tracks of several genres kept the limiter, the level and each ear
@@ -78,10 +200,10 @@ enum Composer {
     /// with the room the volume leaves: none at -8 dB and louder (or an unknown volume), all of it from -10 dB down.
     /// Without that room a loud master gave the whole dose back and ended with less than 1 (at -6 dB: x0.12 of the
     /// preset instead of x0.68, limiter busy).
-    static func dose(kind: DeviceKind, mode: SoundMode, manual: Bool, volumeDb: Double?) -> Double {
+    static func dose(kind: DeviceKind, mode: SoundMode, manual: Bool, volumeDb: Double?, fit: HeadphoneFit = .inEar) -> Double {
         guard kind == .headphones, mode == .music || mode == .auto, !manual else { return 1 }
         let room = min(max((headroomCap(volumeDb: volumeDb, kind: kind) - 2) / 2, 0), 1)
-        return 1 + 0.5 * room
+        return 1 + (fit == .overEar ? max(overEar.dose, 0) : 0.5) * room
     }
 
     /// Bench only (render --strength): a fixed dose instead of the chosen one.
@@ -118,8 +240,16 @@ enum Composer {
         // 1. The device itself
         switch kind {
         case .laptop where laptopSpeakers == .large:
-            // real woofers: their own bass stays untouched, harmonics only suggest the deepest notes
+            // real woofers: nothing is cut, harmonics stand in for the notes below them
             vbHz = low
+            if voiced(kind, ctx.mode) {
+                let v = voicing
+                curve += Curve.bell(110, octaves: 1.5, v.body * (ctx.mode == .movie ? v.movieBody : 1))
+                    + Curve.bell(320, octaves: 1.2, v.lowmid)
+                    + Curve.bell(3000, octaves: 1.6, ctx.mode == .movie ? 0 : v.pres)    // films have their own bell there
+                    + Curve.highShelf(10000, v.air)
+                vb += v.vb
+            }
         case .laptop:
             hpf = 60; vbHz = low; vb = 0.25; ex = 0.05
             curve += Curve.bell(170, octaves: 1.2, 0.8) + Curve.bell(430, octaves: 1.3, -0.8)
@@ -135,8 +265,10 @@ enum Composer {
             // Weight where earbuds can deliver it (kick and 808 body around 120 Hz; open-fit ones lose the deep sub
             // anyway, a sub shelf would only keep the limiter busy). It costs peaks, so it fades with the headroom.
             // A touch less low-mid boom and more air never fade: they cost nothing and keep it open.
-            curve += Curve.bell(120, octaves: 1.4, 2.5)
-            fixedCurve += Curve.bell(300, octaves: 1.2, -0.5) + Curve.highShelf(10000, 2.0)
+            // Closed over-ear headphones play the whole bass themselves: no weight is added (see OverEar).
+            let over = s.fit == .overEar ? overEar : nil
+            curve += Curve.bell(120, octaves: 1.4, over?.body ?? 2.5)
+            fixedCurve += Curve.bell(300, octaves: 1.2, over?.lowmid ?? -0.5) + Curve.highShelf(10000, over?.air ?? 2.0)
         case .external:
             vbHz = 70
         }
@@ -163,6 +295,7 @@ enum Composer {
             fixedWidth = headphoneWidth(space: m.space) - 1
             // and the scene: the wide parts out of the head, what is played never filtered (full from the default 0.3)
             scene = ctx.scene ? min(m.space / 0.3, 1) : 0
+            if s.fit == .overEar { fixedWidth *= max(overEar.width, 0); scene *= min(max(overEar.scene, 0), 1) }
             amb = 0.3 * max(0, m.space - 0.6) / 0.4
         case .speaker: width = 1                            // usually one box: widening and reverb only smear it
         case .external: width = 1 + 0.45 * m.space; amb = 0.12 * m.space
@@ -203,7 +336,8 @@ enum Composer {
         }
 
         // 4. Live adaptation (part of the enhancement, scaled by the headroom budget below)
-        let dose = pure ? 1 : max(doseOverride ?? Self.dose(kind: kind, mode: ctx.mode, manual: s.manual, volumeDb: ctx.volumeDb), 0)
+        let dose = pure ? 1 : max(doseOverride ?? Self.dose(kind: kind, mode: ctx.mode, manual: s.manual, volumeDb: ctx.volumeDb,
+                                                            fit: s.fit), 0)
         // Above 1 the corrections (track balance, loudness, noise) are kept out of the dose and added after it.
         let apart = dose > 1
         var loudDb = 0.0
@@ -212,8 +346,14 @@ enum Composer {
             if s.manual { curve += ManualEQ.curve(s.manualEQ) }
             if s.adaptive {
                 var a = ctx.adaptive.noBoostBelow(low)
-                // earbuds lose the low end anyway: a bass-heavy master is not thinned further there
-                if kind == .headphones { a = Curve(db: zip(a.db, Grid.freqs).map { $1 < 150 ? max($0, 0) : $0 }) }
+                // earbuds lose the low end anyway: a bass-heavy master is not thinned further there; over-ear ones
+                // play it all, so there the balance works both ways
+                if kind == .headphones, s.fit == .overEar {
+                    let lift = max(overEar.trackLift, 0)
+                    a = Curve(db: zip(a.db, Grid.freqs).map { $1 < 150 && $0 > 0 ? $0 * lift : $0 })
+                } else if kind == .headphones {
+                    a = Curve(db: zip(a.db, Grid.freqs).map { $1 < 150 ? max($0, 0) : $0 })
+                }
                 if apart { tuned = a } else { curve += a }
                 if a.db.contains(where: { abs($0) > 0.3 }) { badges.append(tr("Tuned to track", "Под трек")) }
             }
@@ -237,8 +377,7 @@ enum Composer {
             }
         }
         if kind == .laptop || kind == .speaker {
-            // what the box cannot play is never boosted: it would only trip its own limiter
-            curve = curve.noBoostBelow(low * 0.9).capBoost(smallSpeakerBassCapDb, below: 300)
+            curve = boxed(curve, kind, ctx.mode, low: low, treble: !s.manual)
         }
         // Loud masters have no headroom: rather than limit the enhancement, the auto level fades all of it toward
         // the original (at 0 the music passes as it came; personal corrections below stay). The dose scales the
@@ -256,7 +395,7 @@ enum Composer {
             spread *= scale
             levelTarget *= scale
             if scale > 1, kind == .laptop || kind == .speaker {
-                curve = curve.noBoostBelow(low * 0.9).capBoost(smallSpeakerBassCapDb, below: 300)
+                curve = boxed(curve, kind, ctx.mode, low: low, treble: !s.manual)
             }
         }
         if fixedCurve != .flat || fixedWidth != 0 {
@@ -276,7 +415,7 @@ enum Composer {
                 f <= 250 ? min(v, bassPeak) : f >= 3000 ? min(v, treblePeak) : v })
             curve += corrections * room
             if kind == .laptop || kind == .speaker {
-                curve = curve.noBoostBelow(low * 0.9).capBoost(smallSpeakerBassCapDb, below: 300)
+                curve = boxed(curve, kind, ctx.mode, low: low, treble: !s.manual)
             }
         }
         scene = min(scene * dose, 1)                     // 1 is the whole scene as designed

@@ -97,6 +97,21 @@ struct SoundSettings: View {
                             .labelsHidden()
                             .frame(width: 220)
                         }
+                        if model.settings.kind == .headphones {
+                            HStack {
+                                Text(tr("Headphone type", "Вид наушников")).font(.system(size: 12))
+                                Spacer()
+                                Picker("", selection: Binding(get: { model.settings.fit }, set: { v in model.updateSettings { $0.fit = v } })) {
+                                    ForEach(HeadphoneFit.allCases) { Text($0.title).tag($0) }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 260)
+                            }
+                            Text(tr("Closed over-ear headphones play deep bass on their own: Timbre adds none there and keeps the rest.",
+                                    "Закрытые накладные наушники сами играют глубокий бас: там Timbre его не добавляет, остальное остаётся."))
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                         if model.settings.kind == .speaker {
                             HStack {
                                 Text(tr("Speaker size", "Размер колонки")).font(.system(size: 12))
@@ -137,6 +152,11 @@ struct SoundSettings: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                Text(tr("Signal path", "Путь звука")).sectionTitle()
+                SignalPathView(model: model, meters: model.meters)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 Text(tr("Corrections", "Поправки")).sectionTitle()
                 Toggle(isOn: Binding(get: { model.settings.loudnessComp }, set: { v in model.updateSettings { $0.loudnessComp = v } })) {
                     toggleText(tr("Loudness compensation", "Тонкомпенсация"),
@@ -150,8 +170,8 @@ struct SoundSettings: View {
                 }
                 Toggle(isOn: Binding(get: { model.prefs.keepVolume }, set: { v in model.updatePrefs { $0.keepVolume = v } })) {
                     toggleText(tr("Keep the volume", "Не терять громкость"),
-                               tr("To keep loud songs clean Timbre plays up to 4 dB below the original and raises the Mac's volume by the same, so switching it on doesn't make music quieter. If the volume is already at the top, very low on Bluetooth, or can't be changed, Timbre stays a little quieter. The volume goes back when Timbre stops.",
-                                  "Чтобы громкие песни не хрипели, Timbre играет до 4 дБ тише оригинала и на столько же поднимает громкость Мака: с ним музыка не становится тише. Если громкость уже на максимуме, совсем низкая на Bluetooth или не меняется, с Timbre чуть тише. Громкость возвращается, когда Timbre останавливается."))
+                               String(format: tr("To keep loud songs clean Timbre plays up to %.0f dB below the original and raises the Mac's volume by the same, so switching it on doesn't make music quieter. If the volume is already at the top, very low on Bluetooth, or can't be changed, Timbre stays a little quieter. The volume goes back when Timbre stops.",
+                                  "Чтобы громкие песни не хрипели, Timbre играет до %.0f дБ тише оригинала и на столько же поднимает громкость Мака: с ним музыка не становится тише. Если громкость уже на максимуме, совсем низкая на Bluetooth или не меняется, с Timbre чуть тише. Громкость возвращается, когда Timbre останавливается."), Composer.headroomTop(kind: model.settings.kind)))
                 }
                 if model.settings.room != nil {
                     Toggle(isOn: Binding(get: { model.settings.useRoom }, set: { v in model.updateSettings { $0.useRoom = v } })) {

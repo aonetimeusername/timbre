@@ -14,8 +14,8 @@ Timbre remembers every output it has met and treats four kinds differently.
 
 | Output | What changes |
 |---|---|
-| **Mac speakers** | The two speakers sit a hand apart, so stereo comes out narrow. Timbre widens it by cancelling part of what each speaker sends to the opposite ear; the timing comes from your MacBook's screen size. On the smaller MacBooks it also removes what the speakers can't play (below 60 Hz) and adds harmonics of those notes, so a bass line stays audible. The 14- and 16-inch MacBook Pro and the 15-inch MacBook Air have real woofers, and there Timbre leaves the low end almost alone. |
-| **Headphones** | More weight around 120 Hz, where a kick drum has its body, a little less at 300 Hz and more air above 10 kHz. A wider image. And the Scene: whatever is panned wide in the mix gets six quiet early reflections, as from the walls of a small room. The Scene doesn't touch the centre: voice, kick and bass pass through it bit for bit in each ear. |
+| **Mac speakers** | The two speakers sit a hand apart, so stereo comes out narrow. Timbre widens it by cancelling part of what each speaker sends to the opposite ear; the timing comes from your MacBook's screen size. On the smaller MacBooks it also removes what the speakers can't play (below 60 Hz) and adds harmonics of those notes, so a bass line stays audible. The 14- and 16-inch MacBook Pro and the 15-inch MacBook Air have real woofers. There music gets more body around 110 Hz, a little less at 320 Hz, presence at 3 kHz and air above 10 kHz, plus harmonics of the notes that lie below the woofers. Films get a lighter version of the same. |
+| **Headphones** | More weight around 120 Hz, where a kick drum has its body, a little less at 300 Hz and more air above 10 kHz. A wider image. And the Scene: whatever is panned wide in the mix gets six quiet early reflections, as from the walls of a small room. The Scene doesn't touch the centre: voice, kick and bass pass through it bit for bit in each ear. All of that is the sound for earbuds. Closed over-ear headphones play deep bass on their own, so for them (Headphone type: Over-ear in Settings → Sound) Timbre adds no weight at 120 Hz and holds the centre of the mix at the level it had. |
 | **Wireless speaker** | A light touch. A small speaker already protects its own drivers, so Timbre doesn't cut or widen anything: it adds a little bass harmonics and keeps peaks 1.5 dB under full scale. If you measure the room (see below), it also takes down the bass notes your room exaggerates. |
 | **Wired speakers / TV** | A slightly wider image and the corrections from the next table. Otherwise close to the original. |
 
@@ -25,7 +25,7 @@ On any output:
 |---|---|
 | **Quiet listening** | At low volume the ear loses bass and treble first. As you turn the Mac down, Timbre brings them back: up to 4 dB of bass on small speakers, up to 7 dB in headphones. |
 | **The track** | Timbre compares the tonal balance of the song with how well-mastered music of that kind usually sounds and corrects it by at most 2.5 dB. A thin recording gets some body, a boomy one gets cleaned up. It moves slowly. |
-| **Loud songs** | A boost needs headroom, and many modern masters have none. So Timbre plays up to 4 dB below the original and raises the Mac's volume by the same amount; when Timbre stops, the volume goes back. Near full volume there is nothing left to raise, and with a loud master Timbre fades its own processing instead of squashing the song. A look-ahead limiter stands at the end of the chain. |
+| **Loud songs** | A boost needs headroom, and many modern masters have none. So Timbre plays up to 4 dB below the original (up to 6 dB on the larger MacBooks' own speakers) and raises the Mac's volume by the same amount; when Timbre stops, the volume goes back. Near full volume there is nothing left to raise, and with a loud master Timbre fades its own processing instead of squashing the song. A look-ahead limiter stands at the end of the chain. |
 | **Hold: original** | Hold the button in the panel and you hear the unprocessed sound at the same loudness. Let go and Timbre is back. |
 
 <p align="center">
@@ -63,12 +63,12 @@ Two optional measurements. Both stay on your Mac.
   </picture>
 </p>
 
-If you'd rather set the sound yourself, Settings → Sound has four knobs (Bass, Clarity, Space, Energy) and a ten-band equaliser. They are remembered per output and, if you want, per artist. The same page shows the curve Timbre is applying right now.
+If you'd rather set the sound yourself, Settings → Sound has four knobs (Bass, Clarity, Space, Energy) and a ten-band equaliser. They are remembered per output and, if you want, per artist. The same page shows the curve Timbre is applying right now and the signal path: the spectrum as recorded, the spectrum after Timbre and, on a Bluetooth output, an estimate of what the link's compression changes.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/settings-sound-en-dark.png">
-    <img src="docs/media/settings-sound-en-light.png" width="720" alt="Settings, Sound: the curve Timbre applies now, the corrections and the Space slider">
+    <img src="docs/media/settings-sound-en-light.png" width="720" alt="Settings, Sound: the curve Timbre applies now, the signal path, the corrections and the Space slider">
   </picture>
 </p>
 
@@ -76,6 +76,7 @@ If you'd rather set the sound yourself, Settings → Sound has four knobs (Bass,
 
 - It can't make a small speaker play notes it physically can't. Harmonics let you follow a bass line; they don't move air. A 13-inch laptop still has no sub-bass.
 - It doesn't repair a recording. A harsh, clipped master stays harsh, and with no headroom left Timbre mostly gets out of the way.
+- It can't repair Bluetooth. The link compresses the sound after Timbre has done its work, and while an app or dictation is using a headset's microphone the Mac sends that headset phone-quality sound. Settings → Sound shows an estimate of the first and says when the second is happening.
 - It isn't surround. Timbre takes the Mac's stereo mix and gives stereo back. The Scene is a quiet sense of room, not speakers around your head.
 - It can't tune one app and skip another. It is the whole Mac or nothing.
 - It adds delay: about 12 ms at 48 kHz by its own count, which is shorter than one frame of 60 fps video. If you play an instrument through the Mac and monitor it live, turn Timbre off.
@@ -88,7 +89,7 @@ If you'd rather set the sound yourself, Settings → Sound has four knobs (Bass,
 
 If you clicked Don't Allow, go to System Settings → Privacy & Security → Screen & System Audio Recording → System Audio Recording Only and turn on Timbre. Until then the sound plays as is.
 
-When you connect an output Timbre hasn't met, the panel asks what it is. It starts from a guess based on the device's name, and you can correct it.
+When you connect an output Timbre hasn't met, the panel asks what it is. It starts from a guess based on the device's name and, for a Bluetooth device, on whether it has a microphone. You can correct it.
 
 <p align="center">
   <picture>
@@ -104,7 +105,7 @@ To remove it, quit Timbre with the power button in its panel and delete it from 
 ## Does it work on my setup?
 
 - **macOS 14.2 or later.** The system call Timbre uses to get the Mac's sound doesn't exist before that.
-- **Tested on one Mac.** A 14-inch MacBook Pro with M3 Pro on macOS 27, with its own speakers and Apple's Bluetooth earbuds. The presets for smaller MacBooks, wireless speakers, wired speakers and TVs come from measurements and rules; nobody has listened to them on real hardware yet. If something sounds wrong there, please open an issue.
+- **Tested on one Mac.** A 14-inch MacBook Pro with M3 Pro on macOS 27, with its own speakers and Apple's Bluetooth earbuds. The presets for smaller MacBooks, wireless speakers, wired speakers and TVs come from measurements and rules; nobody has listened to them on real hardware yet. The sound for closed over-ear headphones, new in 1.1, was tuned by measurement on a set of tracks and hasn't been confirmed by ear either. If something sounds wrong there, please open an issue.
 - **Intel Macs.** The download is a universal build, but it has never been run on an Intel Mac.
 - **Outputs it leaves alone.** Combined devices (aggregate and multi-output), virtual devices, and audio interfaces whose stereo pair isn't outputs 1 and 2. The panel says so and the sound plays as is.
 - **One output.** Timbre plays everything on the Mac's current output. If an app sends its sound to a device you chose inside that app (a DJ tool cueing to headphones, for example), Timbre catches that too and plays it on the main output. For such setups, turn Timbre off.

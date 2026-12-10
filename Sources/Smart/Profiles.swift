@@ -203,9 +203,20 @@ struct HearingProfile: Codable, Equatable {
     }
 }
 
+/// How headphones sit on the listener. The sound for earbuds assumes a leaky fit and small drivers; closed over-ear
+/// ones play the whole bass themselves (see Composer.OverEar).
+enum HeadphoneFit: String, Codable, CaseIterable, Identifiable {
+    case inEar, overEar
+
+    var id: String { rawValue }
+    var title: String { self == .inEar ? tr("Earbuds", "Вкладыши") : tr("Over-ear", "Накладные") }
+}
+
 /// Everything remembered about one output device.
 struct DeviceSettings: Codable, Equatable {
     var kind: DeviceKind
+    /// Headphones only: earbuds unless the name says otherwise or the listener does (Settings → Sound).
+    var fit: HeadphoneFit = .inEar
     var size: SpeakerSize = .medium
     var mode: SoundMode = .auto
     var macros = Macros()
@@ -281,5 +292,6 @@ extension DeviceSettings {
         useHearing = try c.decodeIfPresent(Bool.self, forKey: .useHearing) ?? useHearing
         loudnessComp = try c.decodeIfPresent(Bool.self, forKey: .loudnessComp) ?? loudnessComp
         adaptive = try c.decodeIfPresent(Bool.self, forKey: .adaptive) ?? adaptive
+        fit = (try? c.decodeIfPresent(HeadphoneFit.self, forKey: .fit)) ?? .inEar
     }
 }

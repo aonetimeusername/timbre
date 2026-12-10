@@ -10,6 +10,8 @@
   tools/survey.py --tsv ...               # tab-separated, for scripts (the table's columns shift with Cyrillic)
   tools/survey.py --fixed                 # the preset alone: no per-track tone tuning
   tools/survey.py --args "--strength 1"   # a fixed dose instead of Timbre's own (or --space 0.6, --bass 0.5, ...)
+  tools/survey.py --kind laptop --volume -11 --vs "" --vs-args "--voicing off"   # the built-in speakers' sound against
+                                          # the one without it (--vs-args: options for the reference side only)
 
 Columns (all out against in, tone relative to 1 kHz so a level change does not show as tone):
   LU    loudness change (BS.1770); the live app gives level back through the device volume
@@ -45,12 +47,12 @@ def tracks(path, only):
     return out[:only] if only else out
 
 
-def render(song, wav, a, sets):
+def render(song, wav, a, sets, extra=""):
     cmd = [a.bin or BIN, "--render", song, wav, "--kind", a.kind] + ([] if a.fixed else ["--adaptive"]) + ["--start", str(a.start),
            "--seconds", str(a.seconds), "--volume-db", str(a.volume), "--preroll", str(a.preroll), "--curve"]
     if sets:
         cmd += ["--set", sets]
-    cmd += a.args.split()
+    cmd += a.args.split() + extra.split()
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"render failed for {os.path.basename(song)}:\n{r.stdout}{r.stderr}")
@@ -131,6 +133,7 @@ def main():
                     help="seconds played before the measured part (0: the start as heard right after switching on)")
     ap.add_argument("--bin", default=None, help="another Timbre binary, e.g. an older build to compare with")
     ap.add_argument("--args", default="", help="more render options for both sides, e.g. '--strength 1.5'")
+    ap.add_argument("--vs-args", default="", help="more render options for the reference A only, e.g. '--voicing off'")
     ap.add_argument("--tsv", action="store_true", help="tab-separated, one track per line (for scripts)")
     ap.add_argument("-j", type=int, default=4)
     a = ap.parse_args()
@@ -145,7 +148,7 @@ def main():
             b = render(s, f"{tmp}/{i}.b.wav", a, a.set)
             ref = d = None
             if a.vs is not None:
-                ref = render(s, f"{tmp}/{i}.a.wav", a, a.vs)
+                ref = render(s, f"{tmp}/{i}.a.wav", a, a.vs, a.vs_args)
                 dl = diff_lufs(f"{tmp}/{i}.a.wav", f"{tmp}/{i}.b.wav")
                 d = None if dl is None else dl - b["out"]
             return b, ref, d

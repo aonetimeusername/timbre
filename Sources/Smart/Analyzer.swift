@@ -94,6 +94,12 @@ final class Analyzer {
         var compDb: Float = 0
         var playing = false
         var outMeanSquare: Double = 0      // processed output power over this tick (noise monitor)
+        // the signal-path picture, only while it is on screen and the output is Bluetooth: the output after an
+        // estimate of the link's compression, what that changed, and how far below the output the change sits
+        var spectrumLink: [Float] = []
+        var spectrumLoss: [Float] = []
+        var linkLossDb: Float = 0          // 0: not known yet
+        var rate = 0.0                     // the engine's sample rate (a Bluetooth headset in its call mode runs at 8 to 24 kHz)
     }
     struct Control: Equatable {
         var trimDb = 0.0
@@ -129,12 +135,30 @@ final class Analyzer {
     private var limHold: Float = 0
     private var control = Control()
     private var silentTicks = 0
+    private var levelByCentre = false
+    private var quietTicks = 0          // ticks without sound: silence that arrives, or no audio at all
+    private var controlDue = false      // the trim moved outside the level's own update
+    private var trimLogged = 0          // 3 dB steps of a raised trim already in the log
     private var idleTicks = 0
+    // The Bluetooth link's estimate for the signal-path picture. Never in the audio path: it reads what was played.
+    private var linkWanted = false
+    private var link: LinkCodec?
+    private var linkRate = 0.0                  // the rate the codec was last asked for (it may have none for it)
+    #if LIVE_CAPTURE
+    private let capture = LiveCapture()
+    #endif
+    private var linkTicks = 0
+    private var histLink = [Float](repeating: 0, count: 4096)
+    private var histLoss = [Float](repeating: 0, count: 4096)
+    private var dispLink = [Float](repeating: -90, count: displayBands.count)
+    private var dispLoss = [Float](repeating: -90, count: displayBands.count)
+    private var linkSignal = 0.0, linkError = 0.0      // running powers of the output and of the change
 
     // Inputs (set from main, read on the queue)
     private var target = 1.0
     private var headroomCap = 0.0
     private var headroomSeed = 0.0      // room a fresh auto level starts with (Composer.headroomSeed)
+    private var headroomBase = 0.0      // room kept ready at all times (Composer.headroomBase)
     private var pendingStart: (trim: Double, headroom: Double)?
     private var content: ContentKind = .unknown
     private var lowHz = 0.0
@@ -151,12 +175,15 @@ final class Analyzer {
         timer = t
     }
 
-    func set(target: Double, headroomCap: Double = 0, headroomSeed: Double = 0, content: ContentKind, speakerLowHz: Double,
-             style: TonalBalancer.Style, classify: Bool) {
+    func set(target: Double, headroomCap: Double = 0, headroomSeed: Double = 0, headroomBase: Double = 0, content: ContentKind, speakerLowHz: Double,
+             style: TonalBalancer.Style, classify: Bool, levelByCentre: Bool = false) {
         queue.async {
             self.target = target
+            self.levelByCentre = levelByCentre
+            if self.level?.byCentre != levelByCentre { self.level?.byCentre = levelByCentre }
             self.headroomCap = headroomCap
             self.headroomSeed = headroomSeed
+            self.headroomBase = headroomBase
             self.content = content
             if abs(speakerLowHz - self.lowHz) > 0.5 { self.lowHz = speakerLowHz; self.level = nil }
             self.style = style
@@ -166,6 +193,49 @@ final class Analyzer {
     }
 
     func newTrack() { queue.async { self.balancer?.reset() } }
+
+    /// The estimate of the Bluetooth link for the signal-path picture: on only while that picture is on screen.
+    func setLink(_ on: Bool) {
+        queue.async {
+            guard on != self.linkWanted else { return }
+            self.linkWanted = on
+            self.dropLink()
+        }
+    }
+
+    private func dropLink() {
+        link = nil
+        linkRate = 0
+        for i in 0..<histLink.count { histLink[i] = 0; histLoss[i] = 0 }
+        for i in 0..<dispLink.count { dispLink[i] = -90; dispLoss[i] = -90 }
+        linkSignal = 0; linkError = 0
+    }
+
+    /// The frames just played, through the link's codec and back, lined up with what went in.
+    private func feedLink(_ frames: Int, rate fs: Double) {
+        if linkRate != fs {
+            dropLink()
+            linkRate = fs
+            link = LinkCodec(rate: fs)
+            if let link {
+                Log.write(String(format: "link: the signal-path picture estimates Bluetooth with %@ %d kbps at %.0f Hz (codec delay %d frames)",
+                                 link.kind.title, link.kbps, fs, link.delay))
+            } else if fs < LinkCodec.lowestRate {
+                Log.write(String(format: "link: the output runs at %.0f Hz, a headset in its call mode (its microphone is in use): nothing to estimate", fs))
+            } else {
+                Log.write(String(format: "link: no AAC encoder at %.0f Hz, the picture goes without it", fs))
+            }
+        }
+        guard let link, frames > 0 else { return }
+        let r = bufOut.withUnsafeBufferPointer { link.follow($0.baseAddress!, frames: frames) }
+        let m = r.decoded.count / 2
+        guard m > 0 else { return }
+        pushHistory(&histLink, r.decoded, m)
+        pushHistory(&histLoss, r.diff, m)
+        let k = min(Double(m) / (3 * fs), 1)                            // about three seconds
+        linkSignal += (r.signal / Double(2 * m) - linkSignal) * k
+        linkError += (r.error / Double(2 * m) - linkError) * k
+    }
 
     /// Another output: the auto level starts again from that device's own last trim and room (not the previous
     /// device's), so a loud master does not limit for seconds while the trim finds its way.
@@ -194,24 +264,29 @@ final class Analyzer {
             if rateChanged { classifier.configure(sampleRate: fs) }
             rate = fs
             level = AutoLevel(sampleRate: fs, speakerLowHz: lowHz)
+            level?.byCentre = levelByCentre
             if balancer == nil || rateChanged { balancer = TonalBalancer(sampleRate: fs) }
             balancer?.style = style
             // a rebuild (device switch, new rate) keeps the room already made, so a loud master doesn't find it
             // again by limiting
             let from = pendingStart ?? (control.trimDb, control.headroomDb)
             pendingStart = nil
-            level?.reset(trim: from.trim, headroom: max(from.headroom, headroomSeed))
+            // room kept ready that the state it starts from did not have yet: the trim starts that much lower, or
+            // the first second plays without it
+            level?.reset(trim: from.trim - max(headroomBase - from.headroom, 0), headroom: max(from.headroom, headroomSeed))
         }
         guard let level, let balancer else { return }
         // No new frames (nothing plays and the device rests, or Timbre is stepping aside): the meters are stale, so
         // the auto level and the tone follow stay as they are, and no FFT runs. The display fades out, then stops.
         if nIn == 0 && nOut == 0 {
             idleTicks += 1
+            quietTicks += 1
             if classify, idleTicks % 30 == 29 { classifier.silence() }    // as for silence that does arrive
             guard idleTicks <= 60 else { return }
             for i in 0..<dispIn.count { dispIn[i] += (-90 - dispIn[i]) * 0.12; dispOut[i] += (-90 - dispOut[i]) * 0.12 }
-            let snap = Snapshot(spectrumIn: dispIn, spectrumOut: dispOut, inPeak: 0, outPeak: 0,
+            var snap = Snapshot(spectrumIn: dispIn, spectrumOut: dispOut, inPeak: 0, outPeak: 0,
                                 limiterDb: 0, compDb: 0, playing: false, outMeanSquare: 0)
+            snap.rate = fs
             DispatchQueue.main.async { self.onSnapshot?(snap) }
             return
         }
@@ -229,9 +304,25 @@ final class Analyzer {
         }
         pushHistory(&histIn, bufIn, nIn)
         pushHistory(&histOut, bufOut, nOut)
+        if linkWanted { feedLink(nOut, rate: fs) }
+        #if LIVE_CAPTURE
+        capture.feed(rate: fs, input: bufIn, nIn, output: bufOut, nOut)
+        #endif
 
         let playing = meters.inPeak > 0.0005
         silentTicks = playing ? 0 : silentTicks + 1
+        if playing {
+            if quietTicks > 60 {
+                let dropped = level.resumed()
+                if dropped > 0 {
+                    controlDue = true
+                    Log.write(String(format: "level: sound is back after a break, a raise of %+.1f dB was left over and is dropped", dropped))
+                }
+            }
+            quietTicks = 0
+        } else {
+            quietTicks += 1
+        }
         if classify && nIn > 0 {
             if playing {
                 for i in 0..<nIn { classifyChunk.append(0.5 * (bufIn[2 * i] + bufIn[2 * i + 1])) }
@@ -242,8 +333,20 @@ final class Analyzer {
         }
 
         if tick % 3 == 0 {
-            var changed = level.update(target: target, limiterDb: Double(limHold), wet: Double(meters.wetMix), headroomCap: headroomCap)
+            let held = Double(limHold)
+            var changed = level.update(target: target, limiterDb: held, wet: Double(meters.wetMix), headroomCap: headroomCap,
+                                       headroomBase: headroomBase, programme: Double(meters.progMix))
             limHold = 0
+            if controlDue { changed = true; controlDue = false }
+            // a raised trim is rare and has crushed a loud master before: the log says what the meters saw each
+            // time it passes another 3 dB on the way up
+            let steps = max(Int((level.trimDb / 3).rounded(.down)), 0)
+            if steps > trimLogged {
+                Log.write(String(format: "level: trim raised to %+.1f dB (in %.1f, out %.1f LUFS, target %+.1f, room %.1f dB, limiter %.1f dB, wet %.2f, programme %.2f)",
+                                 level.trimDb, level.pre.shortTerm, level.post.shortTerm, target, level.headroomDb, held,
+                                 meters.wetMix, meters.progMix))
+            }
+            trimLogged = steps
             if balancer.update(content: content, dt: 0.1) { changed = true }
             if changed {
                 control = Control(trimDb: level.trimDb, boostScale: level.boostScale, adaptive: balancer.curve, measuredDiff: level.measuredDiff,
@@ -265,8 +368,31 @@ final class Analyzer {
         }
         var ms = 0.0
         if nOut > 0 { for i in 0..<(2 * nOut) { ms += Double(bufOut[i] * bufOut[i]) }; ms /= Double(2 * nOut) }
-        let snap = Snapshot(spectrumIn: dispIn, spectrumOut: dispOut, inPeak: meters.inPeak, outPeak: meters.outPeak,
+        var snap = Snapshot(spectrumIn: dispIn, spectrumOut: dispOut, inPeak: meters.inPeak, outPeak: meters.outPeak,
                             limiterDb: meters.limGainDb, compDb: meters.compGainDb, playing: playing, outMeanSquare: ms)
+        snap.rate = fs
+        if linkWanted, link != nil {
+            let pl = histLink.withUnsafeBufferPointer { fft.power($0.baseAddress!) }
+            let pd = histLoss.withUnsafeBufferPointer { fft.power($0.baseAddress!) }
+            let bl = SpectrumAnalyzer.bands(pl, sampleRate: fs, centers: Self.displayBands, fraction: 1.0 / 4.0)
+            let bd = SpectrumAnalyzer.bands(pd, sampleRate: fs, centers: Self.displayBands, fraction: 1.0 / 4.0)
+            for i in 0..<dispLink.count {
+                let a = Float(bl[i]) + 6, b = Float(bd[i]) + 6
+                dispLink[i] = a > dispLink[i] ? dispLink[i] + (a - dispLink[i]) * 0.6 : dispLink[i] + (a - dispLink[i]) * 0.12
+                dispLoss[i] = b > dispLoss[i] ? dispLoss[i] + (b - dispLoss[i]) * 0.6 : dispLoss[i] + (b - dispLoss[i]) * 0.12
+            }
+            snap.spectrumLink = dispLink
+            snap.spectrumLoss = dispLoss
+            if linkSignal > 1e-9, linkError > 0 { snap.linkLossDb = Float(10 * log10(linkError / linkSignal)) }
+            // every 10 s the log says what the strip shows, so the picture can be checked without seeing it
+            linkTicks += 1
+            if linkTicks % 300 == 150, snap.linkLossDb != 0 {
+                let at = [125.0, 500, 2000, 8000].map { f in Self.displayBands.indices.min { abs(log(Self.displayBands[$0] / f)) < abs(log(Self.displayBands[$1] / f)) }! }
+                Log.write(String(format: "link: what the compression changed sits %.1f dB below the played sound; bars at 125 Hz, 500 Hz, 2 kHz, 8 kHz: sound %.0f %.0f %.0f %.0f dB, change %.0f %.0f %.0f %.0f dB",
+                                 -snap.linkLossDb, dispLink[at[0]], dispLink[at[1]], dispLink[at[2]], dispLink[at[3]],
+                                 dispLoss[at[0]], dispLoss[at[1]], dispLoss[at[2]], dispLoss[at[3]]))
+            }
+        }
         DispatchQueue.main.async { self.onSnapshot?(snap) }
     }
 

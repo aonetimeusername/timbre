@@ -59,6 +59,7 @@ typedef struct {
     float limGainDb;             // <= 0
     float wetMix;                // 0..1 current bypass crossfade
     float limHoldDb;             // deepest limiter gain reduction since the previous tb_get_meters call
+    float progMix;               // 0..1: 0 while the programme is silenced (listen-only, test signals, queued audio)
 } tb_meters;
 
 typedef struct tb_engine tb_engine;

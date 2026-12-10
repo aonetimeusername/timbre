@@ -45,6 +45,8 @@ final class AppModel: ObservableObject {
     @Published var comparing = false { didSet { if comparing != oldValue { scheduleCompose() } } }
 
     var panelVisible = false
+    /// The signal-path picture in Settings is on screen: the meters flow, and on Bluetooth so does the link estimate.
+    var pathVisible = false { didSet { if pathVisible != oldValue { syncLink() } } }
     var hearing: HearingProfile? { store.state.hearing }
     var prefs: Prefs { store.state.prefs }
 
@@ -80,6 +82,8 @@ final class AppModel: ObservableObject {
 
     func start() {
         guard !demo else { return }
+        Composer.voicing = Composer.Voicing(overrides: prefs.voicing ?? [:])
+        Composer.overEar = Composer.OverEar(overrides: prefs.overEar ?? [:])
         // a new version is only announced (panel line, About); installing stays the listener's choice
         if prefs.checkUpdates && welcomed { updater.checkIfDue() }      // not before the welcome is answered
         updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
@@ -94,7 +98,7 @@ final class AppModel: ObservableObject {
 
         analyzer.onSnapshot = { [weak self] s in
             guard let self else { return }
-            if self.panelVisible { self.meters.snapshot = s }
+            if self.panelVisible || self.pathVisible { self.meters.snapshot = s }
             self.noise.output(meanSquare: s.outMeanSquare, volumeDb: self.engine.deviceVolumeDb)
         }
         analyzer.onControl = { [weak self] c in
@@ -125,7 +129,9 @@ final class AppModel: ObservableObject {
         if !demo { engine.makeup.recoverAfterCrash() }   // a raise a crashed run left, even if Timbre stays off now
         if welcomed && enabled { startEngine() }
         if prefs.noiseAdaptation && enabled && welcomed { startNoise() }
-        Log.write("app: started on \(MacModel.name) (\(MacModel.laptopSpeakers.rawValue) built-in speakers), welcomed \(welcomed), enabled \(enabled), permission \(permission.rawValue)")
+        let own = (prefs.voicing ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+        let over = (prefs.overEar ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+        Log.write("app: started on \(MacModel.name) (\(MacModel.laptopSpeakers.rawValue) built-in speakers, their sound: \(own.isEmpty ? "default" : own); over-ear headphones: \(over.isEmpty ? "default" : over)), welcomed \(welcomed), enabled \(enabled), permission \(permission.rawValue)")
     }
 
     func startEngine() {
@@ -219,31 +225,61 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The link estimate runs only for a Bluetooth output and only while its picture is looked at.
+    private func syncLink() { analyzer.setLink(pathVisible && (device?.isBluetooth ?? false)) }
+
     private func deviceChanged(_ d: OutputDevice?) {
         device = d
+        syncLink()
         guard let d else { return }
         let key = d.settingsKey
         let known = store.state.devices[key]
         let changed = key != deviceKey
         deviceKey = key
-        settings = known ?? DeviceSettings.defaults(for: d.guessedKind)
+        settings = known ?? Self.guessed(d)
         isNewDevice = known == nil && d.unsupportedReason == nil
         if store.state.deviceNames[key] != d.name { store.update { $0.deviceNames[key] = d.name } }
         if changed {
             Log.write("app: output \(Log.anon(key)) as \(settings.kind.rawValue)\(known == nil ? " (new, guessed)" : "")")
             analyzer.newTrack()
             let m = levelMemory[key]
-            analyzer.start(trim: m?.first ?? 0, headroom: m?.last ?? 0)
+            // never from a remembered raise: a quiet clip can leave the trim at +12 dB, and a loud master starting
+            // there met 11-15 dB of limiting for its first seconds
+            analyzer.start(trim: min(m?.first ?? 0, 0), headroom: m?.last ?? 0)
         }
+        resolveMode(immediate: true)
+        scheduleCompose()
+        // A headset's microphone can appear a moment after its output: look once more before the guess plays for long.
+        if known == nil, d.isBluetooth, settings.kind == .speaker {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.guessAgain(key) }
+        }
+    }
+
+    private static func guessed(_ d: OutputDevice) -> DeviceSettings {
+        var s = DeviceSettings.defaults(for: d.guessedKind)
+        s.fit = d.guessedFit
+        return s
+    }
+
+    private func guessAgain(_ key: String) {
+        guard isNewDevice, key == deviceKey, let id = device?.id, let fresh = OutputDevice(id),
+              fresh.guessedKind != settings.kind else { return }
+        device = fresh
+        settings = Self.guessed(fresh)
+        Log.write("app: output \(Log.anon(key)) as \(settings.kind.rawValue) (new, guessed again)")
         resolveMode(immediate: true)
         scheduleCompose()
     }
 
     /// The popover's "what is this?" card for a device seen for the first time.
     func confirmKind(_ kind: DeviceKind) {
+        if kind != settings.kind || isNewDevice {
+            Log.write("app: output \(Log.anon(deviceKey)) is \(kind.rawValue), the listener says\(isNewDevice ? "" : " (was \(settings.kind.rawValue))")")
+        }
         var s = DeviceSettings.defaults(for: kind)
         s.mode = settings.mode
         s.room = settings.room
+        s.fit = settings.fit
         settings = s
         isNewDevice = false
         saveSettings()
@@ -253,6 +289,7 @@ final class AppModel: ObservableObject {
         var s = settings
         body(&s)
         guard s != settings || isNewDevice else { return }
+        if s.fit != settings.fit { Log.write("app: output \(Log.anon(deviceKey)) headphones are \(s.fit.rawValue), the listener says") }
         settings = s
         isNewDevice = false
         saveSettings()
@@ -370,14 +407,14 @@ final class AppModel: ObservableObject {
     private func logSoundState() {
         let s = settings, t = tuning
         func db(_ v: Double?) -> String { v.map { String(format: "%.1f dB", $0) } ?? "?" }
-        var line = "app: sound at 20 s: \(engine.device.map { Log.anon($0.settingsKey) } ?? "?") as \(s.kind.rawValue), \(enabled ? mode.rawValue : "off")"
+        var line = "app: sound at 20 s: \(engine.device.map { Log.anon($0.settingsKey) } ?? "?") as \(s.kind.rawValue)\(s.kind == .headphones && s.fit == .overEar ? " (over-ear)" : ""), \(enabled ? mode.rawValue : "off")"
         line += ", volume \(db(engine.volumeDb)) (device \(db(engine.deviceVolumeDb)))"
         line += String(format: ", dose %.2f, space %@, %@", tuning?.dose ?? 1,
                        s.spaceChoice.map { String(format: "%.2f", $0) } ?? "default", s.manual ? "manual" : "auto")
         line += String(format: ", boosts x%.2f, reserve %.1f dB, trim %+.1f dB", control.boostScale, control.headroomDb, control.trimDb)
         if let t {
-            line += String(format: ", loudness comp %.1f dB, spatial %.2f, width %.2f, spread %.2f, scene %.2f", t.loudnessCompDb,
-                           t.params.spatialAmount, t.params.width, t.params.spreadAmount, t.params.sceneAmount)
+            line += String(format: ", loudness comp %.1f dB, spatial %.2f, width %.2f, spread %.2f, scene %.2f, vbass %.2f", t.loudnessCompDb,
+                           t.params.spatialAmount, t.params.width, t.params.spreadAmount, t.params.sceneAmount, t.params.vbassAmount)
             line += ", badges: " + t.badges.joined(separator: ", ")
         }
         Log.write(line)
@@ -483,9 +520,11 @@ final class AppModel: ObservableObject {
             if !demo { engine.setParams(p); stats.pushes += 1 }
         }
         if !demo {
-            analyzer.set(target: t.levelTargetDb, headroomCap: Composer.headroomCap(volumeDb: engine.volumeDb, kind: s.kind),
-                         headroomSeed: Composer.headroomSeed(kind: s.kind), content: content, speakerLowHz: Composer.meterLowHz(s), style: style,
-                         classify: settings.mode == .auto || s.adaptive)
+            let base = Composer.headroomBase(volumeDb: engine.volumeDb, kind: s.kind, mode: ctx.mode)
+            analyzer.set(target: t.levelTargetDb, headroomCap: Composer.headroomCap(volumeDb: engine.volumeDb, kind: s.kind, mode: ctx.mode),
+                         headroomSeed: max(Composer.headroomSeed(kind: s.kind), base), headroomBase: base,
+                         content: content, speakerLowHz: Composer.meterLowHz(s), style: style,
+                         classify: settings.mode == .auto || s.adaptive, levelByCentre: Composer.levelByCentre(s))
         }
     }
 

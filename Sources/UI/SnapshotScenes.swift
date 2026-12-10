@@ -14,10 +14,12 @@ enum SnapshotScenes {
             .init(name: "panel-off", width: 340, height: nil) { AnyView(panel(off())) },
             .init(name: "panel-first", width: 340, height: nil) { AnyView(panel(first())) },
             .init(name: "welcome", width: 420, height: nil) { AnyView(WelcomeWindowView(model: first())) },
-            .init(name: "settings-sound", width: 760, height: 900) { AnyView(settings(laptop(), .sound)) },
+            .init(name: "settings-sound", width: 760, height: 1120) { AnyView(settings(laptop(), .sound)) },
             .init(name: "settings-manual", width: 760, height: 1250) { AnyView(settings(laptop(eq: true), .sound)) },
             .init(name: "panel-manual", width: 340, height: nil) { AnyView(panel(laptop(eq: true))) },
             .init(name: "settings-speaker", width: 760, height: 900) { AnyView(settings(speakerWithRoom(), .sound)) },
+            .init(name: "settings-headphones", width: 760, height: 1260) { AnyView(settings(headphones(), .sound)) },
+            .init(name: "settings-callmode", width: 760, height: 1260) { AnyView(settings(headphonesInCall(), .sound)) },
             .init(name: "settings-hearing", width: 760, height: 640) { AnyView(settings(headphones(), .hearing)) },
             .init(name: "settings-hearingtest", width: 760, height: 560) { AnyView(hearingTest()) },
             .init(name: "settings-room", width: 760, height: 640) { AnyView(settings(speakerWithRoom(), .room)) },
@@ -51,7 +53,15 @@ enum SnapshotScenes {
             return Float(base + 3 * sin(Double(i) * 1.3) + 2 * cos(Double(i) * 0.47))
         }
         let output: [Float] = bands.enumerated().map { i, f in input[i] + Float(curve.value(at: f)) + (f < 120 && model.settings.kind == .laptop ? 3 : 0) }
-        return Analyzer.Snapshot(spectrumIn: input, spectrumOut: output, inPeak: 0.6, outPeak: 0.8, limiterDb: 0, compDb: -1.5, playing: true)
+        var snap = Analyzer.Snapshot(spectrumIn: input, spectrumOut: output, inPeak: 0.6, outPeak: 0.8, limiterDb: 0, compDb: -1.5, playing: true)
+        if model.device?.isBluetooth ?? false {
+            // the link's estimate as the app showed it live in a loud passage (its own log, 256 kbps): the level
+            // kept, the change some 38 dB under the bars at 125 Hz, 30 dB at 500 Hz, 22 dB at 2 kHz, 14 dB at 8 kHz
+            snap.spectrumLink = output
+            snap.spectrumLoss = bands.enumerated().map { i, f in output[i] - 42 + Float(4.0 * log2(max(f, 60) / 60)) + Float(1.5 * sin(Double(i) * 0.9)) }
+            snap.linkLossDb = -30
+        }
+        return snap
     }
 
     private static func hearingProfile() -> HearingProfile {
@@ -92,6 +102,17 @@ enum SnapshotScenes {
         let m = AppModel(demoState: st)
         m.setDemo(device: macSpeakers, settings: set, engine: .active, mode: .music, reason: "Spotify", track: track())
         m.meters.snapshot = spectrum(m)
+        return m
+    }
+
+    /// Headphones while an app uses their microphone: the link runs at 24 kHz and carries nothing above 12 kHz.
+    static func headphonesInCall() -> AppModel {
+        let m = headphones()
+        var snap = m.meters.snapshot
+        snap.rate = 24000
+        for (i, f) in Analyzer.displayBands.enumerated() where f > 12000 { snap.spectrumIn[i] = -90; snap.spectrumOut[i] = -90 }
+        snap.spectrumLink = []; snap.spectrumLoss = []; snap.linkLossDb = 0
+        m.meters.snapshot = snap
         return m
     }
 

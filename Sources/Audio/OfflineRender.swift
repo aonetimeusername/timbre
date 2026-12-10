@@ -13,12 +13,14 @@ struct OfflineRender {
         var tuning: Tuning?
         /// The last third of the file, after the auto level has settled.
         var tailLimiterDb = 0.0, tailHeavyShare = 0.0, headroomDb = 0.0
+        var peakTrim = -99.0          // the highest auto-level trim of the render
         /// The output lags the input by this many frames (the limiter look-ahead).
         var latencyFrames = 0
     }
 
     var settings: DeviceSettings
     var mode: SoundMode = .music
+    var style: TonalBalancer.Style = .balanced      // the track balance's target, in the app chosen by the genre
     var volumeDb: Double?
     /// The auto level's trim at the start (the app starts a device from its last one); 0 is a cold start.
     var startTrimDb = 0.0
@@ -31,14 +33,16 @@ struct OfflineRender {
 
     enum Overrides {
         static let keys = ["hpf", "vb", "vbhz", "ex", "exhz", "width", "spatial", "amb", "comp", "eq", "spread", "spreadus", "spreadg",
-                           "sub", "lowmid", "air", "scene"]
+                           "sub", "lowmid", "air", "scene", "body", "pres"]
         /// sub / lowmid / air (dB) add broad tone shapes to the curve: low shelf 70 Hz, bell 300 Hz, high shelf 10 kHz.
+        /// body / pres (dB): a bell at 110 Hz that adds nothing below 65 Hz (where built-in woofers stop), a bell at 3 kHz.
         static func apply(_ o: [String: Double], to t: inout Tuning, sampleRate fs: Double) {
             guard !o.isEmpty else { return }
             var p = t.params
-            if o["sub"] != nil || o["lowmid"] != nil || o["air"] != nil {
+            if ["sub", "lowmid", "air", "body", "pres"].contains(where: { o[$0] != nil }) {
                 let tone = Curve.lowShelf(70, o["sub"] ?? 0) + Curve.bell(300, octaves: 1.2, o["lowmid"] ?? 0)
                     + Curve.highShelf(10000, o["air"] ?? 0)
+                    + Curve.bell(110, octaves: 1.5, o["body"] ?? 0).noBoostBelow(65) + Curve.bell(3000, octaves: 1.6, o["pres"] ?? 0)
                 t.curveL += tone
                 t.curveR += tone
                 let gl = EQBank.fit(t.curveL, sampleRate: fs), gr = EQBank.fit(t.curveR, sampleRate: fs)
@@ -95,9 +99,10 @@ struct OfflineRender {
         return (out, rate)
     }
 
-    static func write(_ url: URL, samples: [Float], rate: Double) throws {
+    /// `float`: 32-bit float samples, which keep what stands above full scale (24-bit integers otherwise).
+    static func write(_ url: URL, samples: [Float], rate: Double, float: Bool = false) throws {
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2,
-                                       AVLinearPCMBitDepthKey: 24, AVLinearPCMIsFloatKey: false]
+                                       AVLinearPCMBitDepthKey: float ? 32 : 24, AVLinearPCMIsFloatKey: float]
         let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         let n = samples.count / 2
         guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(n)) else { return }
@@ -121,8 +126,12 @@ struct OfflineRender {
         ctx.volumeDb = volumeDb
         ctx.noise = noise
         let level = AutoLevel(sampleRate: rate, speakerLowHz: Composer.meterLowHz(settings))
-        level.reset(trim: startTrimDb, headroom: Composer.headroomSeed(kind: settings.kind))   // as the app starts it
+        level.byCentre = Composer.levelByCentre(settings)
+        var peakTrim = -99.0
+        let base = Composer.headroomBase(volumeDb: volumeDb, kind: settings.kind, mode: ctx.mode)
+        level.reset(trim: startTrimDb - base, headroom: max(Composer.headroomSeed(kind: settings.kind), base))   // as the app starts it
         let balancer = TonalBalancer(sampleRate: rate)
+        balancer.style = style
         var tuning = Composer.compose(ctx, sampleRate: rate)
         Overrides.apply(overrides, to: &tuning, sampleRate: rate)
         tb_set_params(engine, &tuning.params)
@@ -185,8 +194,10 @@ struct OfflineRender {
                     if holdLim < -1.5 { tailHeavy += 1 }
                 }
                 var changed = level.update(target: tuning.levelTargetDb, limiterDb: holdLim, wet: Double(meters.wetMix),
-                                           headroomCap: Composer.headroomCap(volumeDb: volumeDb, kind: settings.kind))
+                                           headroomCap: Composer.headroomCap(volumeDb: volumeDb, kind: settings.kind, mode: ctx.mode),
+                                           headroomBase: base, programme: Double(meters.progMix))
                 holdLim = 0
+                peakTrim = max(peakTrim, level.trimDb)
                 if adaptive, balancer.update(content: .music, dt: 0.1) { changed = true }
                 if changed {
                     ctx.levelTrimDb = level.trimDb
@@ -210,6 +221,7 @@ struct OfflineRender {
         rep.minLimiterDb = minLim
         rep.heavyLimitShare = Double(limHeavy) / Double(max(limTicks, 1))
         rep.finalTrim = level.trimDb
+        rep.peakTrim = max(peakTrim, level.trimDb)
         rep.boostScale = level.boostScale
         rep.headroomDb = level.headroomDb
         rep.badges = tuning.badges

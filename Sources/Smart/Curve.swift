@@ -111,6 +111,11 @@ struct Curve: Codable, Equatable {
     func capBoost(_ maxDb: Double, below f: Double) -> Curve {
         Curve(db: zip(db, Grid.freqs).map { $1 < f ? min($0, maxDb) : $0 })
     }
+
+    /// Caps boosts above `f` at `maxDb` (cuts untouched).
+    func capBoost(_ maxDb: Double, above f: Double) -> Curve {
+        Curve(db: zip(db, Grid.freqs).map { $1 > f ? min($0, maxDb) : $0 })
+    }
 }
 
 /// A single parametric bell (room-correction notches etc.).

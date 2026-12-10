@@ -50,6 +50,8 @@ final class LoudnessMeter {
     private let blockLen: Int
     private(set) var blocks: [Double] = []      // mean square per 400 ms block (integrated)
     var keepBlocks = false
+    /// Measure the centre of the image (L+R) alone: what a widener adds at the sides then does not count.
+    var centre = false
 
     /// `speakerLowHz`: measure "as heard" on a small speaker, ignoring bass it cannot play.
     init(sampleRate: Double, tau: Double = 1.5, speakerLowHz: Double = 0) {
@@ -71,6 +73,7 @@ final class LoudnessMeter {
     func feed(_ x: UnsafePointer<Float>, frames: Int) {
         for i in 0..<frames {
             var l = Double(x[2 * i]), r = Double(x[2 * i + 1])
+            if centre { l = (l + r) / 2; r = l }
             l = filters[0][1].process(filters[0][0].process(l))
             r = filters[1][1].process(filters[1][0].process(r))
             let ms = l * l + r * r
@@ -119,22 +122,45 @@ final class AutoLevel {
         post = LoudnessMeter(sampleRate: sampleRate, speakerLowHz: speakerLowHz)
     }
 
+    /// Hold the level of the centre instead of the whole loudness. A wider image adds loudness at the sides, and
+    /// matching the whole takes it back from the centre: on a wide mix the voice and the bass came out 1.5-3 dB
+    /// lower, which closed headphones play as a squeezed bass.
+    var byCentre = false { didSet { pre.centre = byCentre; post.centre = byCentre } }
+
     /// Starts from a known state: the last trim and the room already made (carried over a rebuild, or a seed).
     func reset(trim: Double = 0, headroom: Double = 0) { trimDb = trim; headroomDb = max(headroom, 0) }
+
+    /// Sound is back after a break (2 s or more of silence or of no audio at all). A raise of the trim is stale by
+    /// then: what comes next may be a loud master, and one that started at +12 dB met 11-15 dB of limiting.
+    /// Returns the raise it dropped, 0 if there was none.
+    func resumed() -> Double {
+        guard trimDb > 0 else { return 0 }
+        let was = trimDb
+        trimDb = 0
+        return was
+    }
 
     /// Deepest limiter gain reduction over the last ~2 s (dB, <= 0).
     private var limWindow: [Double] = []
     private(set) var limiterRecent = 0.0
+    private var raiseHold = 0           // update ticks left in which the trim may only go down
 
     /// Call ~10 times a second with the limiter's deepest reduction since the last call. `headroomCap`: how much
     /// quieter than the target the processed sound may get to make room (the device volume has room above it).
+    /// `headroomBase`: the part of it kept ready at all times, for a sound known to need it on any loud master.
     /// Returns true when the trim moved enough to send new parameters.
-    func update(target: Double, limiterDb: Double, wet: Double, headroomCap: Double = 0) -> Bool {
+    /// `programme`: 0 while the engine keeps the programme silent (listen-only, a test signal): the output then says
+    /// nothing about the trim, and following it raised the trim to +12 dB while the input played on.
+    func update(target: Double, limiterDb: Double, wet: Double, headroomCap: Double = 0, headroomBase: Double = 0,
+                programme: Double = 1) -> Bool {
         limWindow.append(limiterDb)
         if limWindow.count > 20 { limWindow.removeFirst() }
         limiterRecent = limWindow.min() ?? 0
         let p = pre.shortTerm, q = post.shortTerm
-        guard p > -50, q > -70, wet > 0.99 else { return false }
+        // once the programme is back the output meter needs about 3 s to catch up with the input one, which never
+        // stopped; until then a low reading is no reason to raise the trim
+        if programme <= 0.99 { raiseHold = 30 }
+        guard p > -50, q > -70, wet > 0.99, programme > 0.99 else { return false }
         // A busy limiter means this master has no headroom. Give up extra loudness first (down to -1 dB),
         // then shrink the enhancement boosts; give both back slowly once there is room again.
         measuredDiff = q - p
@@ -145,12 +171,17 @@ final class AutoLevel {
         // enhancement; "Hold: original" is level-matched, so the comparison stays fair. Near full volume, fade the
         // enhancement toward the original instead, and only then give up loudness. Give both back slowly once the
         // limiter has rested for a while.
-        headroomDb = min(headroomDb, max(headroomCap, 0))
+        headroomDb = min(max(headroomDb, headroomBase), max(headroomCap, 0))
         restTicks = limiterRecent > -0.3 ? restTicks + 1 : 0
         func toward(_ t: Double) -> Double { min(max((t - measuredDiff) * 0.15, -0.3), 0.3) }
         // Act once per tick that actually limited (the 2 s window only gates the way back): one stray peak must
         // not count twenty times.
-        if limiterDb < -1.5 {
+        if limiterDb < -7, trimDb > 3 {
+            // A raise this large under a limiter this deep is not a call for room: the raise itself is wrong (left
+            // over from a moment when the output said nothing). Half of the excess goes at once; at 0.15 dB a tick a
+            // loud master was crushed for 8 s. Ordinary playback touches -7 dB too, but never with the trim raised.
+            step = max(-0.15 + (limiterDb + 7) * 0.5, -3)
+        } else if limiterDb < -1.5 {
             if headroomDb < headroomCap - 0.01 {
                 headroomDb = min(headroomCap, headroomDb + 0.15)
                 step = -0.15
@@ -163,9 +194,10 @@ final class AutoLevel {
             step = min(0, toward(target - headroomDb))
         } else {
             if boostScale < 1 { boostScale = min(1, boostScale + 0.005); scaleChanged = true }
-            else if headroomDb > 0, restTicks > 100 { headroomDb = max(0, headroomDb - 0.01) }
+            else if headroomDb > headroomBase, restTicks > 100 { headroomDb = max(headroomBase, headroomDb - 0.01) }
             step = toward(target - headroomDb)
         }
+        if raiseHold > 0 { raiseHold -= 1; step = min(step, 0) }
         let new = min(max(trimDb + step, -12), 12)
         guard abs(new - trimDb) > 0.02 else { return scaleChanged }
         trimDb = new

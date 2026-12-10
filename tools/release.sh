@@ -18,8 +18,12 @@ DMGBUILD=${DMGBUILD:-tools/.venv/bin/dmgbuild}
 rm -rf "${WORK:?}" dist
 mkdir -p "$WORK" dist
 
-ARCHS="arm64 x86_64" assemble_app "$APP"
+SWIFT_FLAGS= ARCHS="arm64 x86_64" assemble_app "$APP"
 lipo -info "$APP/Contents/MacOS/Timbre"
+# the developer's recording of the live sound must not ship: any local process could ask for it
+if strings "$APP/Contents/MacOS/Timbre" | grep -q "capture: recording"; then     # its log line (a short literal such as the file's name is not in the strings)
+  echo "! the release build holds the live capture (LIVE_CAPTURE is set somewhere)"; exit 1
+fi
 "$APP/Contents/MacOS/Timbre" --selftest | tail -1
 arch -x86_64 "$APP/Contents/MacOS/Timbre" --selftest | tail -1      # the Intel slice too (Rosetta)
 sign_app "$APP" --release
@@ -62,4 +66,13 @@ xcrun stapler validate dist/Timbre.dmg
 cp dist/Timbre.dmg "dist/Timbre-$VERSION.dmg"
 (cd dist && shasum -a 256 Timbre.dmg "Timbre-$VERSION.dmg" > SHA256SUMS.txt)
 ls -la dist
+# dist/ and build/release are wiped by the next run: keep this version where the developer keeps private files
+if [[ -d Local ]]; then
+  keep=Local/release-$VERSION
+  mkdir -p "$keep"
+  cp dist/Timbre.dmg "dist/Timbre-$VERSION.dmg" dist/SHA256SUMS.txt "$keep/"
+  python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$keep/Timbre.app"
+  ditto "$APP" "$keep/Timbre.app"
+  echo "→ kept in $keep (tools/same-as.py --old $keep/Timbre.app)"
+fi
 echo "→ release $VERSION ready in dist/"

@@ -217,11 +217,13 @@ enum SelfTest {
         }
 
         // 12. Composer, built-in speakers at low volume with the bass knob up. Small ones (Air, 13"): no boost they
-        //     cannot play, harmonics instead. Large ones (14/16" Pro): their own bass is kept (no high-pass), few
-        //     harmonics. Both: the upper-bass boosts never stack past the cap.
+        //     cannot play, harmonics instead. Large ones (14/16" Pro): their own bass is kept (no high-pass, nothing
+        //     added below the woofers). Both: the upper-bass boosts never stack past the cap (the large ones' own
+        //     sound has a higher one), and without that sound the large ones are as before it: few harmonics, 4 dB.
         do {
-            let saved = Composer.laptopSpeakers
-            defer { Composer.laptopSpeakers = saved }
+            let saved = Composer.laptopSpeakers, savedVoicing = Composer.voicing
+            defer { Composer.laptopSpeakers = saved; Composer.voicing = savedVoicing }
+            Composer.voicing = Composer.Voicing()
             var s = DeviceSettings.defaults(for: .laptop)
             s.macros.bass = 1
             var ctx = TuningContext(settings: s)
@@ -234,14 +236,261 @@ enum SelfTest {
             let small = Composer.compose(ctx, sampleRate: fs)
             Composer.laptopSpeakers = .large
             let large = Composer.compose(ctx, sampleRate: fs)
-            let cap = Composer.smallSpeakerBassCapDb + 0.05
+            Composer.voicing = .off
+            let plain = Composer.compose(ctx, sampleRate: fs)
+            Composer.voicing = Composer.Voicing()
+            let cap = Composer.smallSpeakerBassCapDb + 0.05, capLarge = Composer.voicing.bassCap + 0.05
             let ok = maxBoost(small, 20, 90) <= 0.01 && small.params.vbassAmount > 0.5 && small.params.hpfHz > 0
-                && large.params.hpfHz == 0 && large.params.vbassAmount < 0.5 && maxBoost(large, 20, 67) <= 0.01
-                && maxBoost(small, 20, 300) <= cap && maxBoost(large, 20, 300) <= cap
+                && large.params.hpfHz == 0 && maxBoost(large, 20, 67) <= 0.01
+                && maxBoost(small, 20, 300) <= cap && maxBoost(large, 20, 300) <= capLarge
+                && plain.params.hpfHz == 0 && plain.params.vbassAmount < 0.5 && maxBoost(plain, 20, 300) <= cap
             check("built-in speakers: small get harmonics, large keep their own bass, no stacked bass boost", ok,
                   String(format: "small: below 90 Hz %+.1f dB, vbass %.2f, hpf %.0f | large: vbass %.2f, hpf %.0f | max to 300 Hz %+.1f / %+.1f dB",
                          maxBoost(small, 20, 90), small.params.vbassAmount, small.params.hpfHz, large.params.vbassAmount,
                          large.params.hpfHz, maxBoost(small, 20, 300), maxBoost(large, 20, 300)))
+        }
+
+        // 12a. Auto level, a trim that must not run away. While the engine keeps the programme silent and the input
+        //      plays on, the output meter only decays: following it raised the trim to +12 dB. A raise left over
+        //      after a break is dropped. A limiter working this deep pulls a wrong trim down in a few ticks.
+        do {
+            let rate = 48000.0, n = 4800
+            var noise = [Float](repeating: 0, count: 2 * n)
+            let zeros = [Float](repeating: 0, count: 2 * n)
+            var seed: UInt32 = 7
+            for i in 0..<(2 * n) { seed = seed &* 1664525 &+ 1013904223; noise[i] = (Float(seed >> 8) / 8388608 - 1) * 0.1 }
+            func run(_ lv: AutoLevel, ticks: Int, out: [Float], programme: Double, limiter: Double = 0) {
+                for _ in 0..<ticks {
+                    noise.withUnsafeBufferPointer { lv.pre.feed($0.baseAddress!, frames: n) }
+                    out.withUnsafeBufferPointer { lv.post.feed($0.baseAddress!, frames: n) }
+                    _ = lv.update(target: 0, limiterDb: limiter, wet: 1, programme: programme)
+                }
+            }
+            let gated = AutoLevel(sampleRate: rate, speakerLowHz: 0), blind = AutoLevel(sampleRate: rate, speakerLowHz: 0)
+            let sound = noise
+            for lv in [gated, blind] { run(lv, ticks: 60, out: sound, programme: 1) }        // settled on the same sound
+            let settled = gated.trimDb
+            run(gated, ticks: 60, out: zeros, programme: 0)                                   // silenced, and told so
+            run(blind, ticks: 60, out: zeros, programme: 1)                                   // silenced, not told
+            run(gated, ticks: 30, out: sound, programme: 1)                                   // back: the output meter catches up
+            let back = gated.trimDb
+            let stale = AutoLevel(sampleRate: rate, speakerLowHz: 0)
+            stale.reset(trim: 12)
+            let dropped = stale.resumed()
+            let deep = AutoLevel(sampleRate: rate, speakerLowHz: 0)
+            deep.reset(trim: 12)
+            for _ in 0..<5 { run(deep, ticks: 1, out: sound, programme: 1, limiter: -(deep.trimDb + 2)) }   // the limiter eats the excess
+            let ok = abs(settled) < 0.5 && abs(back - settled) < 0.05 && blind.trimDb > settled + 5
+                && dropped == 12 && stale.trimDb == 0 && stale.resumed() == 0 && deep.trimDb < 5.5
+            check("auto level: no raise while the programme is silent, a stale raise dropped, a deep limiter pulls it down", ok,
+                  String(format: "silenced 6 s and 3 s after: trim %+.2f (settled %+.2f; not told: %+.1f) | after a break +12 -> %+.0f | limiter 14 dB deep: +12 -> %+.1f in 0.5 s",
+                         back, settled, blind.trimDb, stale.trimDb, deep.trimDb))
+        }
+
+        // 12c. What a new output is taken for. A Bluetooth headset's microphone is a device of its own, so a headset
+        //      that was renamed (no hint left in the name) is told from a speaker by that sibling.
+        do {
+            let bt = kAudioDeviceTransportTypeBluetooth, usb = kAudioDeviceTransportTypeUSB
+            let uids = ["AA-BB-CC-DD-EE-FF:input", "AA-BB-CC-DD-EE-FF:output", "11-22-33-44-55-66:output", "BuiltInSpeakerDevice"]
+            let headsetMic = OutputDevice.hasMicSibling(uid: "AA-BB-CC-DD-EE-FF:output", among: uids)
+            let speakerMic = OutputDevice.hasMicSibling(uid: "11-22-33-44-55-66:output", among: uids)
+            func guess(_ name: String, _ transport: UInt32, mic: Bool) -> DeviceKind {
+                OutputDevice.guessKind(name: name, isBuiltIn: false, dataSource: nil, transport: transport, hasInput: mic)
+            }
+            let ok = headsetMic && !speakerMic && !OutputDevice.hasMicSibling(uid: "BuiltInSpeakerDevice", among: uids)
+                && guess("my ears", bt, mic: headsetMic) == .headphones && guess("kitchen", bt, mic: speakerMic) == .speaker
+                && guess("JBL Clip 5", bt, mic: true) == .speaker && guess("QuietComfort Ultra", bt, mic: false) == .headphones
+                && guess("DAC", usb, mic: false) == .external
+                && OutputDevice.guessKind(name: "MacBook Pro Speakers", isBuiltIn: true, dataSource: "ispk", transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false) == .laptop
+                && OutputDevice.guessKind(name: "External Headphones", isBuiltIn: true, dataSource: "hdpn", transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false) == .headphones
+            check("new output: a renamed Bluetooth headset is headphones by its microphone, a speaker stays a speaker", ok,
+                  "renamed headset with a mic sibling -> \(guess("my ears", bt, mic: headsetMic).rawValue), without one -> \(guess("kitchen", bt, mic: speakerMic).rawValue)")
+        }
+
+        // 12d. Closed over-ear headphones: no weight added at 120 Hz, the dose stays at 1 at low volumes, a bass-heavy
+        //      master may be thinned (never on earbuds), and settings saved before the choice existed mean earbuds.
+        do {
+            func tuning(_ fit: HeadphoneFit, bassCut: Double = 0) -> Tuning {
+                var s = DeviceSettings.defaults(for: .headphones)
+                s.fit = fit
+                s.adaptive = bassCut != 0
+                var ctx = TuningContext(settings: s)
+                ctx.mode = .music
+                ctx.volumeDb = -14
+                ctx.adaptive = Curve.lowShelf(120, bassCut)
+                return Composer.compose(ctx, sampleRate: 48000)
+            }
+            func at(_ t: Tuning, _ f: Double) -> Double { t.curveL.value(at: f) }
+            let was = Composer.overEar
+            Composer.overEar = Composer.OverEar()
+            let ear = tuning(.inEar), over = tuning(.overEar)
+            let earCut = tuning(.inEar, bassCut: -3), overCut = tuning(.overEar, bassCut: -3)
+            Composer.overEar = Composer.OverEar(overrides: ["width": 0, "scene": 0, "air": 0, "nonsense": 9])
+            let bare = tuning(.overEar)
+            Composer.overEar = was
+            let old = try? JSONDecoder().decode(DeviceSettings.self, from: Data(#"{"kind":"headphones"}"#.utf8))
+            let named = OutputDevice.guessFit(name: "QuietComfort Ultra Headphones") == .overEar
+                && OutputDevice.guessFit(name: "QuietComfort Ultra Earbuds") == .inEar
+                && OutputDevice.guessFit(name: "AirPods Max") == .overEar && OutputDevice.guessFit(name: "AirPods Pro") == .inEar
+                && OutputDevice.guessFit(name: "Studio Buds") == .inEar && OutputDevice.guessFit(name: "my ears") == .inEar
+            func width(_ t: Tuning) -> Double { Double(t.params.width) }
+            // the auto level of over-ear headphones holds the centre: a widened copy of two unlike channels is not
+            // turned down for the loudness its sides gained
+            let rate = 48000.0, n = 4800
+            var x = [Float](repeating: 0, count: 2 * n), y = [Float](repeating: 0, count: 2 * n)
+            var seed: UInt32 = 11
+            for i in 0..<(2 * n) { seed = seed &* 1664525 &+ 1013904223; x[i] = (Float(seed >> 8) / 8388608 - 1) * 0.1 }
+            for i in 0..<n {
+                let m = (x[2 * i] + x[2 * i + 1]) / 2, sd = (x[2 * i] - x[2 * i + 1]) / 2 * 1.6
+                y[2 * i] = m + sd; y[2 * i + 1] = m - sd
+            }
+            func settle(byCentre: Bool) -> Double {
+                let lv = AutoLevel(sampleRate: rate, speakerLowHz: 0)
+                lv.byCentre = byCentre
+                for _ in 0..<80 {
+                    x.withUnsafeBufferPointer { lv.pre.feed($0.baseAddress!, frames: n) }
+                    y.withUnsafeBufferPointer { lv.post.feed($0.baseAddress!, frames: n) }
+                    _ = lv.update(target: 0, limiterDb: 0, wet: 1)
+                }
+                return lv.trimDb
+            }
+            let whole = settle(byCentre: false), centre = settle(byCentre: true)
+            var overSet = DeviceSettings.defaults(for: .headphones)
+            overSet.fit = .overEar
+            let ok = at(ear, 120) - at(over, 120) > 3 && at(over, 120) < 1 && at(over, 12000) - at(bare, 12000) > 1
+                && ear.dose > 1.4 && over.dose == 1 && width(over) > 1.5 && width(over) < width(ear) && over.params.sceneAmount > 0.9
+                && at(overCut, 60) < at(over, 60) - 2 && at(earCut, 60) >= at(ear, 60) - 0.05
+                && width(bare) == 1 && bare.params.sceneAmount == 0
+                && old?.fit == .inEar && named
+                && whole < -1.5 && abs(centre) < 0.3
+                && Composer.levelByCentre(overSet) && !Composer.levelByCentre(DeviceSettings.defaults(for: .headphones))
+            check("over-ear headphones: no bass added, dose 1, a bass-heavy master thinned, old settings mean earbuds", ok,
+                  String(format: "120 Hz: earbuds %+.1f, over-ear %+.1f dB | dose %.2f / %.2f | width %.2f / %.2f | 60 Hz under a -3 dB track cut: %+.1f / %+.1f dB | widened copy, output not fed back: the whole loudness drives the trim to %+.1f, the centre holds it at %+.1f",
+                         at(ear, 120), at(over, 120), ear.dose, over.dose, width(ear), width(over), at(earCut, 60) - at(ear, 60), at(overCut, 60) - at(over, 60),
+                         whole, centre))
+        }
+
+        // 12e. The Bluetooth link's estimate for the signal-path picture: a running signal through AAC and back in
+        //      blocks of uneven size stays lined up with what went in (a wrong delay would make the difference as
+        //      loud as the signal), keeps its level, and differs far below the music.
+        do {
+            let rate = 48000.0, n = 96000
+            var x = [Float](repeating: 0, count: 2 * n)
+            var seed: UInt32 = 5
+            var low: Float = 0
+            for i in 0..<n {
+                let t = Double(i) / rate
+                seed = seed &* 1664525 &+ 1013904223
+                low += ((Float(seed >> 8) / 8388608 - 1) - low) * 0.05                  // noise that falls with frequency
+                let tone = Float(0.2 * sin(2 * .pi * 110 * t) + 0.12 * sin(2 * .pi * 440 * t) + 0.06 * sin(2 * .pi * 2500 * t))
+                x[2 * i] = tone + 0.3 * low
+                x[2 * i + 1] = tone * 0.8 - 0.2 * low
+            }
+            var signal = 0.0, error = 0.0, frames = 0
+            var delay = -1
+            if let codec = LinkCodec(rate: rate) {
+                delay = codec.delay
+                var pos = 0, k = 0
+                while pos < n {
+                    let take = min([1600, 1601, 733, 4096, 37][k % 5], n - pos)
+                    let r = x.withUnsafeBufferPointer { codec.follow($0.baseAddress! + 2 * pos, frames: take) }
+                    if pos > 9600 { signal += r.signal; error += r.error }            // past the codec's start
+                    frames += r.decoded.count / 2
+                    pos += take; k += 1
+                }
+            }
+            let below = 10 * log10(max(signal, 1e-12) / max(error, 1e-12))
+            let trip = LinkCodec.roundTrip(x, rate: rate, kbps: 256, kind: .lc)
+            let kept = trip?.report.kept[5] ?? -99            // 1 kHz third octave
+            check("link estimate: AAC round trip stays lined up in a stream, keeps the level, differs far below the music",
+                  delay > 500 && delay < 4000 && below > 25 && frames > n - 8192 && abs(kept) < 0.5 && trip?.report.delay == delay,
+                  String(format: "delay %d frames, %d of %d frames back, difference %.1f dB below the signal, 1 kHz kept %+.2f dB", delay, frames, n, below, kept))
+        }
+
+        // 12g. A rate the link's codec cannot run at never ends the app: a Bluetooth headset drops to 8-24 kHz
+        //      the moment an app uses its microphone, and the encoder answers a bad setting with an exception.
+        //      Every rate either gives no codec or one that takes a block.
+        do {
+            var said: [String] = []
+            var ok = true
+            for rate in [8000.0, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000] {
+                for kind in [LinkCodec.Kind.lc, .eld] {
+                    for kbps in [256, 192, 64] {
+                        guard let codec = LinkCodec(rate: rate, kbps: kbps, kind: kind) else {
+                            if rate == 44100 || rate == 48000, kbps >= 192 { ok = false; said.append("none at \(Int(rate)) \(kind.rawValue) \(kbps)") }
+                            continue
+                        }
+                        if rate < LinkCodec.lowestRate { ok = false; said.append("a codec at \(Int(rate))") }
+                        let x = [Float](repeating: 0.1, count: 2 * 3000)
+                        _ = x.withUnsafeBufferPointer { codec.follow($0.baseAddress!, frames: 3000) }
+                    }
+                }
+            }
+            check("link estimate: call-mode and odd sample rates give no codec instead of ending the app", ok,
+                  said.isEmpty ? "8 to 192 kHz, both codecs, three bitrates" : said.joined(separator: ", "))
+        }
+
+        // 12f. The link report sees what a lossy codec does to a loud master: music flattened at full scale comes
+        //      back with peaks above it (a decoder that clamped its output would hide them from the report), and
+        //      the same music 3 dB lower comes back under full scale.
+        do {
+            let rate = 48000.0, n = 96000
+            var loud = [Float](repeating: 0, count: 2 * n)
+            for i in 0..<n {
+                let t = Double(i) / rate
+                let v = 1.1 * sin(2 * .pi * 55 * t) + 0.7 * sin(2 * .pi * 1370 * t) + 0.5 * sin(2 * .pi * 5210 * t) + 0.4 * sin(2 * .pi * 9130 * t)
+                loud[2 * i] = Float(min(max(v, -1), 1))
+                loud[2 * i + 1] = Float(min(max(0.9 * v, -1), 1))
+            }
+            let quiet = loud.map { $0 * 0.707 }
+            let a = LinkCodec.roundTrip(loud, rate: rate, kbps: 256, kind: .lc)?.report
+            let b = LinkCodec.roundTrip(quiet, rate: rate, kbps: 256, kind: .lc)?.report
+            check("link report: a master flattened at full scale comes back above it, the same 3 dB lower does not",
+                  (a?.peakIn ?? -9) > -0.01 && (a?.oversIn ?? 1) == 0 && (a?.peakOut ?? 0) > 0.2 && (a?.overs ?? 0) > 100
+                      && (a?.overWindows ?? 0) > 0.05 && (b?.overs ?? 1) == 0 && (b?.peakOut ?? 0) < -1,
+                  String(format: "in %+.2f dBFS, out %+.2f dBFS with %d samples above full scale in %.0f %% of 10 ms windows; 3 dB lower: out %+.2f dBFS, %d above",
+                         a?.peakIn ?? 0, a?.peakOut ?? 0, a?.overs ?? 0, (a?.overWindows ?? 0) * 100, b?.peakOut ?? 0, b?.overs ?? -1))
+        }
+
+        // 12b. The large built-in speakers' own sound at a normal volume: body where the woofers play and nothing
+        //      below them, air on top; a track the balance already brightened stays under the treble cap; in a call
+        //      and with the sound switched off the tone is the preset alone.
+        do {
+            let saved = Composer.laptopSpeakers, savedVoicing = Composer.voicing
+            defer { Composer.laptopSpeakers = saved; Composer.voicing = savedVoicing }
+            Composer.laptopSpeakers = .large
+            Composer.voicing = Composer.Voicing()
+            var ctx = TuningContext(settings: DeviceSettings.defaults(for: .laptop))
+            ctx.mode = .music
+            ctx.volumeDb = -11
+            func at(_ t: Tuning, _ hz: Double) -> Double {
+                t.curveL.db[Grid.freqs.enumerated().min { abs($0.element - hz) < abs($1.element - hz) }!.offset]
+            }
+            let on = Composer.compose(ctx, sampleRate: fs)
+            ctx.adaptive = Curve.highShelf(3000, 6)                 // the track balance asks for a lot more treble
+            let bright = Composer.compose(ctx, sampleRate: fs)
+            ctx.adaptive = .flat
+            Composer.voicing = .off
+            let off = Composer.compose(ctx, sampleRate: fs)
+            ctx.mode = .voice                                       // a call: with the sound and without it, the same
+            let callOff = Composer.compose(ctx, sampleRate: fs)
+            Composer.voicing = Composer.Voicing()
+            let callOn = Composer.compose(ctx, sampleRate: fs)
+            let call = callOn.curveL.db == callOff.curveL.db && callOn.params.vbassAmount == callOff.params.vbassAmount
+                && Composer.headroomCap(volumeDb: -24, kind: .laptop, mode: .voice) == 4
+                && Composer.headroomBase(volumeDb: -24, kind: .laptop, mode: .voice) == 0
+            let v = Composer.Voicing()
+            let top = Grid.freqs.enumerated().filter { $0.element > 2500 }.map { bright.curveL.db[$0.offset] }.max() ?? 0
+            let ok = at(on, 110) > at(off, 110) + 0.8 * v.body && at(on, 50) <= 0.01 && at(on, 12500) > at(off, 12500) + 0.6 * v.air
+                && at(on, 320) < at(off, 320) && on.params.vbassAmount > off.params.vbassAmount + 0.8 * Float(v.vb)
+                && on.params.hpfHz == 0 && top <= v.trebleCap + 0.05 && abs(at(off, 110)) < 1.5 && call
+                && Composer.headroomCap(volumeDb: -24, kind: .laptop, mode: .music) == v.room
+                && Composer.headroomBase(volumeDb: -24, kind: .laptop, mode: .music) == v.base
+                && Composer.headroomBase(volumeDb: -7, kind: .laptop, mode: .music) == 1       // never past the cap
+            check("large built-in speakers: body and air added, nothing below the woofers, treble capped, calls as before", ok,
+                  String(format: "110 Hz %+.1f (without %+.1f), 50 Hz %+.1f, 320 Hz %+.1f, 12.5 kHz %+.1f (without %+.1f), vbass %.2f (without %.2f), bright track max %+.1f dB, call the same: %@",
+                         at(on, 110), at(off, 110), at(on, 50), at(on, 320), at(on, 12500), at(off, 12500),
+                         on.params.vbassAmount, off.params.vbassAmount, top, call ? "yes" : "NO"))
         }
 
         // 13. Hearing test: a simulated listener with known thresholds (and some indecision) is found within 3 dB
@@ -381,6 +630,7 @@ enum SelfTest {
             Composer.laptopSpeakers = .large
             var r = OfflineRender(settings: DeviceSettings.defaults(for: .laptop))
             r.volumeDb = -24
+            let roomCap = Composer.headroomCap(volumeDb: -24, kind: .laptop, mode: r.mode)     // what the volume gives back
             let (y, rep) = r.process(x, rate: rate)
             r.volumeDb = -2
             let (yFull, repFull) = r.process(x, rate: rate)
@@ -393,7 +643,7 @@ enum SelfTest {
                 return m.integrated
             }
             let diff = tailLUFS(y) - tailLUFS(x), diffFull = tailLUFS(yFull) - tailLUFS(x)
-            let ok = rep.boostScale > 0.9 && rep.headroomDb > 0.5 && diff > -4.5 && rep.tailHeavyShare < 0.05
+            let ok = rep.boostScale > 0.9 && rep.headroomDb > 0.5 && diff > -(roomCap + 0.5) && rep.tailHeavyShare < 0.05
                 && repFull.boostScale < 0.95 && diffFull > -1 && repFull.tailHeavyShare < 0.05
             check("clipped loud master: room made at low volume, faded near full, limiter resting", ok,
                   String(format: "volume -24 dB: boosts x%.2f, %+.1f LU, room %.1f dB, limiter >1.5 dB %.0f%% | volume -2 dB: boosts x%.2f, %+.1f LU, limiter >1.5 dB %.0f%%",

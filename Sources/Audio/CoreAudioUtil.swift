@@ -185,6 +185,7 @@ struct OutputDevice: Equatable {
         self.name = CA.name(id)
         self.transport = CA.transport(id)
         self.hasInput = !CA.streamChannels(id, kAudioObjectPropertyScopeInput).isEmpty
+            || Self.hasMicSibling(uid: uid, among: CA.devices().compactMap { CA.uid($0) })
         self.dataSource = CA.dataSource(id)
     }
 
@@ -214,14 +215,43 @@ struct OutputDevice: Equatable {
         return uid
     }
 
+    /// A Bluetooth headset's microphone is a device of its own ("<address>:input" beside "<address>:output"), so the
+    /// output's own input streams say nothing about it: two renamed headsets were taken for speakers.
+    static func hasMicSibling(uid: String, among uids: [String]) -> Bool {
+        let tail = ":output"
+        guard uid.hasSuffix(tail) else { return false }
+        return uids.contains(uid.dropLast(tail.count) + ":input")
+    }
+
+    var guessedFit: HeadphoneFit { Self.guessFit(name: name) }
+
+    /// Earbuds or over-ear, from the name alone. A name that says nothing means earbuds: the listener can change it
+    /// in Settings. Words for earbuds win ("... Studio Buds", "QuietComfort ... Earbuds").
+    static func guessFit(name: String) -> HeadphoneFit {
+        let n = name.lowercased()
+        if n.contains("airpods max") { return .overEar }
+        if ["bud", "wf-", "in-ear", "earphone", "earpods"].contains(where: { n.contains($0) }) { return .inEar }
+        let overEarWords = ["quietcomfort", "wh-", "over-ear", "on-ear", "studio", "solo", "marshall major", "marshall monitor",
+                            "px7", "px8", "mdr-", "ath-m"]
+        return overEarWords.contains(where: { n.contains($0) }) ? .overEar : .inEar
+    }
+
     var guessedKind: DeviceKind {
+        Self.guessKind(name: name, isBuiltIn: isBuiltIn, dataSource: dataSource.map { CA.fourCC($0) }, transport: transport,
+                       hasInput: hasInput)
+    }
+
+    /// What an output probably is, from its name first and then from how it is connected and whether it has a
+    /// microphone (a headset does, a speaker mostly does not).
+    static func guessKind(name: String, isBuiltIn: Bool, dataSource: String?, transport: UInt32, hasInput: Bool) -> DeviceKind {
+        let isBluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
         let n = name.lowercased()
         let headphoneWords = ["airpods", "beats", "buds", "headphone", "headset", "earbud", "earphone", "наушник", "wh-", "wf-",
                               "quietcomfort", "qc ", "momentum", "pods", "jabra", "marshall major", "marshall minor", "marshall motif"]
         let speakerWords = ["speaker", "колонк", "jbl", "boom", "marshall", "soundlink", "sonos", "homepod", "станция", "alice",
                             "flip", "charge", "xtreme", "pulse", "clip", "beosound", "srs-", "soundcore motion", "partybox", "tv"]
         if isBuiltIn {
-            if let ds = dataSource, CA.fourCC(ds) == "hdpn" { return .headphones }
+            if dataSource == "hdpn" { return .headphones }
             return n.contains("headphone") ? .headphones : .laptop
         }
         if headphoneWords.contains(where: { n.contains($0) }) { return .headphones }

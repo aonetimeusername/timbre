@@ -5,6 +5,13 @@ struct PanelView: View {
     @ObservedObject var model: AppModel
     var openWindow: (SettingsSection) -> Void = { _ in }
 
+    private func legend(_ color: Color, _ text: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 1.5).fill(color).frame(width: 7, height: 7)
+            Text(text).font(.system(size: 9.5)).foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
@@ -15,11 +22,23 @@ struct PanelView: View {
                 if model.enabled {
                     if model.isNewDevice, let d = model.device { NewDeviceCard(model: model, device: d) }
                     if model.engineState == .active || model.engineState == .waiting {
-                        SpectrumView(meters: model.meters, curve: averageCurve, active: model.tuning?.params.enabled == 1,
-                                     comparing: model.comparing)
-                            .frame(height: 92)
-                            .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.6)))
+                        VStack(alignment: .leading, spacing: 5) {
+                            SpectrumView(meters: model.meters, curve: averageCurve, active: model.tuning?.params.enabled == 1,
+                                         comparing: model.comparing)
+                                .frame(height: 92)
+                            HStack(spacing: 10) {
+                                legend(Color.primary.opacity(0.25), tr("as recorded", "в записи"))
+                                legend(Color.brand, tr("after Timbre", "после Timbre"))
+                                if model.tuning?.params.enabled == 1 {
+                                    HStack(spacing: 4) {
+                                        Capsule().fill(Color.primary.opacity(0.75)).frame(width: 10, height: 1.6)
+                                        Text(tr("what it changes", "что меняет")).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.6)))
                     }
                     modes
                     if model.settings.manual { manualNote }

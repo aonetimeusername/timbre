@@ -252,7 +252,7 @@ struct tb_engine {
     uint64_t ringR[2];
 
     // meters
-    _Atomic float mInPeak, mInRms, mOutPeak, mOutRms, mComp, mLim, mWet, mLimHold;
+    _Atomic float mInPeak, mInRms, mOutPeak, mOutRms, mComp, mLim, mWet, mLimHold, mProg;
 };
 
 void tb_params_default(tb_params *p) {
@@ -554,6 +554,7 @@ void tb_get_meters(tb_engine *e, tb_meters *m) {
     m->limGainDb = atomic_load_explicit(&e->mLim, memory_order_relaxed);
     m->wetMix = atomic_load_explicit(&e->mWet, memory_order_relaxed);
     m->limHoldDb = atomic_exchange_explicit(&e->mLimHold, 0.f, memory_order_relaxed);
+    m->progMix = atomic_load_explicit(&e->mProg, memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------- processing stages
@@ -1100,6 +1101,7 @@ static void process_block(tb_engine *e, const float *inL, const float *inR, floa
         if (now < hold) atomic_store_explicit(&e->mLimHold, now, memory_order_relaxed);
     }
     atomic_store_explicit(&e->mWet, e->wet, memory_order_relaxed);
+    atomic_store_explicit(&e->mProg, e->prog, memory_order_relaxed);
 }
 
 void tb_process_ex(tb_engine *e, const float *inL, const float *inR, float *outL, float *outR, int frames,

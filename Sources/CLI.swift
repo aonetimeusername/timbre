@@ -8,8 +8,92 @@ enum CLI {
     }
     static func number(_ args: [String], _ name: String) -> Double? { value(args, name).flatMap(Double.init) }
 
+    /// --link: a file through the Bluetooth link's codec and back, and what differs.
+    static func link(_ a: [String]) -> Int32 {
+        guard let path = a.first, !path.hasPrefix("--") else { print("--link file [--kbps 256] [--aac lc|eld] [--start S --seconds N] [--out decoded.wav] [--stream 1600 [--bars side]]"); return 2 }
+        let kbps = Int(number(a, "--kbps") ?? 256)
+        guard let kind = LinkCodec.Kind(rawValue: value(a, "--aac") ?? "lc") else { print("--aac: lc or eld"); return 2 }
+        do {
+            let (x, rate) = try OfflineRender.load(URL(fileURLWithPath: path), start: number(a, "--start") ?? 0, seconds: number(a, "--seconds") ?? 0)
+            guard let (decoded, rep) = LinkCodec.roundTrip(x, rate: rate, kbps: kbps, kind: kind) else {
+                print("link: no \(kind.title) encoder at \(Int(rate)) Hz and \(kbps) kbps, or the file is under a second"); return 1
+            }
+            func row(_ v: [Double], _ format: String) -> String {
+                zip(LinkCodec.reportLabels, v).map { String(format: "%@ " + format, $0, $1) }.joined(separator: "  ")
+            }
+            print(String(format: "link      %@ %d kbps at %.0f Hz, %.1f s, the round trip is %d frames late", kind.title, kbps, rate, Double(rep.frames) / rate, rep.delay))
+            print("kept      " + row(rep.kept, "%+.1f"))
+            print("kept side " + row(rep.keptSide, "%+.1f") + String(format: "   side/mid %.1f -> %.1f dB", rep.widthIn, rep.widthOut))
+            print("lost mid  " + row(rep.noiseMid, "%.0f"))
+            print("lost side " + row(rep.noiseSide, "%.0f"))
+            print(String(format: "total     the difference sits %.1f dB below the music in the centre, %.1f dB below it at the sides", -rep.totalMid, -rep.totalSide))
+            print(String(format: "peaks     source %+.2f dBFS (true %+.2f), decoded %+.2f dBFS (true %+.2f); above full scale: source %d samples, decoded %d samples in %.2f %% of 10 ms windows",
+                         rep.peakIn, rep.truePeakIn, rep.peakOut, rep.truePeakOut, rep.oversIn, rep.overs, rep.overWindows * 100))
+            // the signal-path picture's own scale: what stands above its floor is drawn
+            print("picture   music  " + zip(LinkCodec.shownLabels, rep.shownMusic).map { String(format: "%@ %.0f", $0, $1) }.joined(separator: "  "))
+            print("picture   change " + zip(LinkCodec.shownLabels, rep.shownChange).map { String(format: "%@ %.0f", $0, $1) }.joined(separator: "  ")
+                  + String(format: "   (the strips' floor is %.0f dB)", SignalPathView.Strip.floorDb))
+            if let out = value(a, "--out") { try OfflineRender.write(URL(fileURLWithPath: out), samples: decoded, rate: rate) }
+            // the way the app's signal-path picture feeds the codec: a running stream in uneven pieces
+            if let chunk = number(a, "--stream").map({ max(Int($0), 16) }) {
+                guard let codec = LinkCodec(rate: rate, kbps: kbps, kind: kind) else { print("stream    no encoder"); return 1 }
+                var signal = 0.0, error = 0.0, back = 0, pos = 0, turn = 0
+                var diff: [Float] = [], kept: [Float] = []
+                let n = x.count / 2
+                // the picture's own bars: the analyzer's history, spectrum and fast-rise / slow-fall smoothing
+                let fft = SpectrumAnalyzer(size: 4096)
+                var histMusic = [Float](repeating: 0, count: 4096), histLoss = histMusic
+                let centers = Analyzer.displayBands
+                var barMusic = [Float](repeating: -90, count: centers.count), barLoss = barMusic
+                var sumMusic = [Double](repeating: 0, count: centers.count), sumLoss = sumMusic
+                var ticks = 0
+                // --bars side: the same bars for the side (L-R)/2, which a mono sum never shows
+                let sideBars = value(a, "--bars") == "side"
+                func push(_ hist: inout [Float], _ v: [Float]) {
+                    let mono = stride(from: 0, to: v.count, by: 2).map { 0.5 * (sideBars ? v[$0] - v[$0 + 1] : v[$0] + v[$0 + 1]) }
+                    hist = Array((hist + mono).suffix(4096))
+                }
+                while pos < n {
+                    // every third piece is half as long again, as the analysis timer's pieces vary
+                    let take = min(turn % 3 == 2 ? chunk * 3 / 2 : chunk, n - pos)
+                    let r = x.withUnsafeBufferPointer { codec.follow($0.baseAddress! + 2 * pos, frames: take) }
+                    signal += r.signal; error += r.error; back += r.decoded.count / 2
+                    diff += r.diff
+                    kept += x[(2 * (back - r.decoded.count / 2))..<(2 * back)]
+                    pos += take; turn += 1
+                    push(&histMusic, r.decoded); push(&histLoss, r.diff)
+                    let bm = SpectrumAnalyzer.bands(histMusic.withUnsafeBufferPointer { fft.power($0.baseAddress!) }, sampleRate: rate, centers: centers, fraction: 1.0 / 4.0)
+                    let bl = SpectrumAnalyzer.bands(histLoss.withUnsafeBufferPointer { fft.power($0.baseAddress!) }, sampleRate: rate, centers: centers, fraction: 1.0 / 4.0)
+                    for i in 0..<centers.count {
+                        let a = Float(bm[i]) + 6, b = Float(bl[i]) + 6
+                        barMusic[i] += (a - barMusic[i]) * (a > barMusic[i] ? 0.6 : 0.12)
+                        barLoss[i] += (b - barLoss[i]) * (b > barLoss[i] ? 0.6 : 0.12)
+                    }
+                    if Double(pos) > 2 * rate {
+                        for i in 0..<centers.count { sumMusic[i] += Double(barMusic[i]); sumLoss[i] += Double(barLoss[i]) }
+                        ticks += 1
+                    }
+                }
+                if ticks > 0 {
+                    let pick = LinkCodec.shownBands.map { f in centers.indices.min { abs(log(centers[$0] / f)) < abs(log(centers[$1] / f)) }! }
+                    print("stream    bars music  " + zip(LinkCodec.shownLabels, pick).map { String(format: "%@ %.0f", $0, sumMusic[$1] / Double(ticks)) }.joined(separator: "  "))
+                    print("stream    bars change " + zip(LinkCodec.shownLabels, pick).map { String(format: "%@ %.0f", $0, sumLoss[$1] / Double(ticks)) }.joined(separator: "  ")
+                          + "   (as the app draws them, averaged over the run)")
+                }
+                func bands(_ v: [Float]) -> [Double] {
+                    SpectrumAnalyzer.bands(LTAS.of(Measure.midSide(v).mid, sampleRate: rate), sampleRate: rate, centers: LinkCodec.reportBands, fraction: 1.0 / 3.0)
+                }
+                print(String(format: "stream    pieces of %d and %d frames, %d of %d frames back, the difference sits %.1f dB below the music",
+                             chunk, chunk * 3 / 2, back, n, -10 * log10(max(error, 1e-20) / max(signal, 1e-20))))
+                print("stream    lost mid  " + row(zip(bands(diff), bands(kept)).map { $0 - $1 }, "%.0f"))
+            }
+            return 0
+        } catch { print("link: \(error.localizedDescription)"); return 1 }
+    }
+
     static func run(_ args: [String]) -> Int32? {
         guard args.count > 1 else { return nil }
+        if args[1].hasPrefix("--") { Log.tools = true }       // the app's log stays the app's
         switch args[1] {
         case "--selftest":
             return SelfTest.run()
@@ -33,6 +117,8 @@ enum CLI {
             return SpatialDemo.run(Array(args.dropFirst(2)))
         case "--smoke":
             return Smoke.run(Array(args.dropFirst(2)))
+        case "--link":
+            return link(Array(args.dropFirst(2)))
         case "--snapshot":
             return SnapshotRunner.run(Array(args.dropFirst(2)))
         case "--help", "-h":
@@ -44,6 +130,14 @@ enum CLI {
                                                  audio (quits the menu-bar Timbre for the test, starts it again after)
               --render in out.wav [options]      process a file exactly like the live app
                   --kind laptop|headphones|speaker|external   --size small|medium|large
+                  --laptop-speakers small|large (built-in speakers of another Mac; default: this one's)
+                  --style balanced|bassHeavy|acoustic (track balance target; the app takes bassHeavy for hip-hop,
+                    electronic and the like when it knows the genre)
+                  --fit inEar|overEar (headphones: earbuds, the default, or closed over-ear ones)
+                  --over-ear width=0.5,scene=0,... (the over-ear sound with other numbers; implies --fit overEar;
+                    keys body lowmid air width scene dose trackLift centre)
+                  --voicing off | body=3,air=0,... (the large built-in speakers' own sound: without it, or with
+                    other numbers; keys body lowmid pres air vb bassCap trebleCap room base movieBody)
                   --mode music|movie|voice|game|night|pure     --adaptive
                   --bass -1..1 --clarity -1..1 --space 0..1 --energy 0..1
                   --volume-db -20 (system volume, for loudness compensation)   --noise 0..1 (noise around)
@@ -63,9 +157,17 @@ enum CLI {
               --smoke [--seconds 15]             live loop on BlackHole with the test signal (no tap, no prompts;
                                                  refuses while another Timbre runs, --force to override)
               --probe apps                       which processes Core Audio reports as playing / recording
+              --link file [--kbps 256] [--aac lc|eld] [--start 30 --seconds 60] [--out decoded.wav] [--stream 1600 [--bars side]]
+                                                 what a Bluetooth link does to the file: through Apple's AAC encoder and
+                                                 back at the file's rate, then per band how much level is kept and how
+                                                 far below the music the difference sits, centre and sides apart,
+                                                 and the peaks before and after (what comes back above full scale);
+                                                 --stream: as the app's signal-path picture feeds it, with its bars
+                                                 (an estimate of the link: the Mac's real choice is in bluetoothd's log)
             """)
             return 0
         default:
+            Log.tools = false         // not a command-line run after all: the app was started with an argument
             return nil
         }
     }
@@ -82,9 +184,46 @@ enum CLI {
         if let v = number(a, "--space") { settings.macros.space = v }
         if let v = number(a, "--energy") { settings.macros.energy = v }
         if let v = number(a, "--strength") { Composer.doseOverride = v }  // bench: a fixed dose instead of Composer.dose
+        if let v = value(a, "--laptop-speakers") {     // bench: another Mac's built-in speaker class
+            guard let c = MacModel.LaptopSpeakers(rawValue: v) else { print("--laptop-speakers: small or large, got \(v)"); return 2 }
+            Composer.laptopSpeakers = c
+        }
+        if let set = value(a, "--voicing") {      // bench: the large built-in speakers' sound, `off` or key=value pairs
+            var o: [String: Double] = [:]
+            for pair in set.split(separator: ",") where set != "off" {
+                let kv = pair.split(separator: "=").map(String.init)
+                guard kv.count == 2, Composer.Voicing.keys.contains(kv[0]), let v = Double(kv[1]) else {
+                    print("--voicing: expected off or key=value with keys \(Composer.Voicing.keys.joined(separator: ", ")), got \(pair)")
+                    return 2
+                }
+                o[kv[0]] = v
+            }
+            Composer.voicing = set == "off" ? .off : Composer.Voicing(overrides: o)
+        }
+        if let v = value(a, "--fit") {            // bench: earbuds or closed over-ear headphones
+            guard let f = HeadphoneFit(rawValue: v) else { print("--fit: inEar or overEar, got \(v)"); return 2 }
+            settings.fit = f
+        }
+        if let set = value(a, "--over-ear") {     // bench: the over-ear sound with other numbers, key=value pairs
+            var o: [String: Double] = [:]
+            for pair in set.split(separator: ",") {
+                let kv = pair.split(separator: "=").map(String.init)
+                guard kv.count == 2, Composer.OverEar.keys.contains(kv[0]), let v = Double(kv[1]) else {
+                    print("--over-ear: expected key=value with keys \(Composer.OverEar.keys.joined(separator: ", ")), got \(pair)")
+                    return 2
+                }
+                o[kv[0]] = v
+            }
+            Composer.overEar = Composer.OverEar(overrides: o)
+            settings.fit = .overEar
+        }
         settings.adaptive = a.contains("--adaptive")
         var r = OfflineRender(settings: settings)
         r.mode = value(a, "--mode").flatMap(SoundMode.init(rawValue:)) ?? .music
+        if let v = value(a, "--style") {      // bench: the track balance's target as the app picks it by genre
+            guard let st = TonalBalancer.Style(rawValue: v) else { print("--style: balanced, bassHeavy or acoustic, got \(v)"); return 2 }
+            r.style = st
+        }
         r.volumeDb = number(a, "--volume-db")
         r.startTrimDb = number(a, "--start-trim") ?? 0
         r.noise = number(a, "--noise") ?? 0
@@ -138,8 +277,9 @@ enum CLI {
             let refIn = Measure.lufs(x, rate: rate), refOut = Measure.lufs(y, rate: rate)
             print(String(format: "loudness  in %.1f LUFS  out %.1f LUFS  (%+.1f LU, app meter%@)   BS.1770: %.1f -> %.1f (%+.1f LU)",
                          rep.inLUFS, rep.outLUFS, rep.outLUFS - rep.inLUFS, pre > 0 ? " incl. preroll" : "", refIn, refOut, refOut - refIn))
-            print(String(format: "peak      in %.1f dBTP  out %.1f dBTP   limiter max %.1f dB, >3 dB in %.0f%% of time   auto-level trim %+.1f dB, boosts x%.2f, room made %.1f dB",
-                         Measure.db(tpIn), Measure.db(tpOut), rep.minLimiterDb, rep.heavyLimitShare * 100, rep.finalTrim, rep.boostScale, rep.headroomDb))
+            print(String(format: "peak      in %.1f dBTP  out %.1f dBTP   limiter max %.1f dB, >3 dB in %.0f%% of time   auto-level trim %+.1f dB, boosts x%.2f, room made %.1f dB, trim at most %+.1f dB",
+                         Measure.db(tpIn), Measure.db(tpOut), rep.minLimiterDb, rep.heavyLimitShare * 100, rep.finalTrim, rep.boostScale, rep.headroomDb,
+                         max(rep.peakTrim, rep.finalTrim)))
             print(String(format: "settled   last third: limiter max %.1f dB, >1.5 dB in %.0f%% of time", rep.tailLimiterDb, rep.tailHeavyShare * 100))
             print(String(format: "speed     %.0fx real time   badges: %@", rep.realtimeFactor, rep.badges.joined(separator: ", ")))
             // octave-band change, out minus in: "bands" is the mid (L+R)/2 as before, "side" the stereo difference

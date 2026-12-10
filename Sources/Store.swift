@@ -10,6 +10,11 @@ struct Prefs: Codable, Equatable {
     var keepVolume = true                // raise the Mac's volume by the reserve the auto level keeps
     var scene = true                     // headphones: the scene (no UI yet; off: "prefs": {"scene": false})
     var checkUpdates = true              // once a day, asks GitHub for the latest release (About → off)
+    /// Numbers of the large built-in speakers' sound that differ from the defaults (no UI; see Composer.Voicing):
+    /// "prefs": {"voicing": {"body": 3}}; absent = the defaults.
+    var voicing: [String: Double]?
+    /// The same for closed over-ear headphones (see Composer.OverEar): "prefs": {"overEar": {"width": 0.5}}.
+    var overEar: [String: Double]?
 }
 
 /// Everything persisted, in one JSON file: ~/Library/Application Support/Timbre/state.json
@@ -101,6 +106,8 @@ extension Prefs {
         keepVolume = try c.decodeIfPresent(Bool.self, forKey: .keepVolume) ?? d.keepVolume
         checkUpdates = try c.decodeIfPresent(Bool.self, forKey: .checkUpdates) ?? d.checkUpdates
         scene = try c.decodeIfPresent(Bool.self, forKey: .scene) ?? d.scene
+        voicing = try c.decodeIfPresent([String: Double].self, forKey: .voicing)
+        overEar = try c.decodeIfPresent([String: Double].self, forKey: .overEar)
     }
 }
 

@@ -13,10 +13,13 @@ enum Log {
         for b in s.utf8 { h = (h ^ UInt32(b)) &* 16777619 }
         return String(format: "dev-%06x", h & 0xFFFFFF)
     }
+    /// Command-line runs (self-test, renders, probes) set this before their first line and write to
+    /// timbre-tools.log: in the app's own log their lines read as if the app had played or classified something.
+    static var tools = false
     static let url: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Timbre")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("timbre.log")
+        return dir.appendingPathComponent(tools ? "timbre-tools.log" : "timbre.log")
     }()
     static var echo = ProcessInfo.processInfo.environment["TIMBRE_LOG_STDERR"] == "1"
     private static let stamp: DateFormatter = {

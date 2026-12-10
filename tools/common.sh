@@ -26,7 +26,9 @@ assemble_app() {
         -ICore/include -c "$c" -o "$o"
       objs+=("$o")
     done
-    swiftc -O -swift-version 5 -target "$arch-apple-macos$MIN_MACOS" -module-name Timbre \
+    # SWIFT_FLAGS: extra compiler flags. TIMBRE_CAPTURE=1 tools/build.sh passes -D LIVE_CAPTURE (the developer's
+    # recording of the live sound, Sources/Audio/LiveCapture.swift); a release is always built without it.
+    swiftc -O -swift-version 5 -target "$arch-apple-macos$MIN_MACOS" -module-name Timbre ${=SWIFT_FLAGS:-} \
       -import-objc-header Core/include/tb_dsp.h "${sources[@]}" "${objs[@]}" -o "build/Timbre-$arch"
     slices+=("build/Timbre-$arch")
   done

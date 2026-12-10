@@ -258,6 +258,11 @@ final class AudioEngine {
             let aggInputs = CA.streamChannels(agg, kAudioObjectPropertyScopeInput)
             let aggOutputs = CA.streamChannels(agg, kAudioObjectPropertyScopeOutput)
             Log.write("engine: \(Log.anon(dev.settingsKey)) \(Int(sampleRate)) Hz, device inputs \(devInputs), aggregate in \(aggInputs) out \(aggOutputs), tap \(useTap), self excluded \(excludedSelf)")
+            if dev.isBluetooth, sampleRate < LinkCodec.lowestRate {
+                // a Bluetooth headset whose microphone is in use: the Mac talks to it in phone quality
+                let holders = micHolders()
+                Log.write("engine: the headset runs in its call mode (\(Int(sampleRate)) Hz); microphone in use by \(holders.isEmpty ? "nobody seen" : holders.joined(separator: ", "))")
+            }
             if useTap && aggInputs.count <= devInputs.count {
                 // nothing to process: running would only mute the Mac. Fail, so the Mac plays by itself; retried in 2 s
                 throw fail("the tap stream is missing from the aggregate device", -1)
@@ -533,6 +538,19 @@ final class AudioEngine {
         let b = bundleID.lowercased()
         if b.hasPrefix("com.apple.") { return appleCallers.contains { b.hasPrefix($0) } }
         return true
+    }
+
+    /// Every other process recording from a physical microphone right now, a call or not (for the log).
+    func micHolders() -> [String] {
+        let me = getpid()
+        var names: [String] = []
+        for p in CA.processes() where CA.isRunningInput(p) {
+            let pid = CA.pid(ofProcess: p)
+            guard pid != me, CA.inputDevices(ofProcess: p).contains(where: { CA.isPhysical($0) }) else { continue }
+            let bundle = CA.bundleID(ofProcess: p) ?? ""
+            names.append(!bundle.isEmpty ? bundle : CA.executablePath(pid: pid).map { ($0 as NSString).lastPathComponent } ?? "pid \(pid)")
+        }
+        return names
     }
 
     /// Name of another app that records from a physical microphone right now (a call), or nil.
